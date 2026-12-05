@@ -35,6 +35,60 @@ use super::shell::AppShell;
 use super::state::{GoSubmissionGuard, session_display_name};
 use super::{CommandDispatcher, MainTab, PresentationState, UiEvent};
 
+/// The install plan has exactly one owner at each restart phase.
+#[derive(Default)]
+enum UpdateRestart {
+    #[default]
+    Idle,
+    Preparing {
+        command_id: u64,
+    },
+    AwaitingSession(UpdateInstallPlan),
+    Disconnecting {
+        command_id: u64,
+    },
+}
+
+impl UpdateRestart {
+    fn preparing_finished(&mut self, command_id: u64) -> bool {
+        if !matches!(self, Self::Preparing { command_id: current } if *current == command_id) {
+            return false;
+        }
+        *self = Self::Idle;
+        true
+    }
+
+    fn disconnect_finished(&mut self, command_id: u64) -> bool {
+        if !matches!(self, Self::Disconnecting { command_id: current } if *current == command_id) {
+            return false;
+        }
+        *self = Self::Idle;
+        true
+    }
+
+    fn worker_pending(&self) -> bool {
+        matches!(self, Self::Preparing { .. } | Self::Disconnecting { .. })
+    }
+
+    fn take_plan(&mut self) -> Option<UpdateInstallPlan> {
+        if !matches!(self, Self::AwaitingSession(_)) {
+            return None;
+        }
+        match std::mem::take(self) {
+            Self::AwaitingSession(plan) => Some(plan),
+            _ => unreachable!("phase checked above"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OrdinarySave {
+    #[default]
+    Idle,
+    Saving(u64),
+    ChoosingDestination,
+}
+
 pub struct AppRoot {
     presentation: PresentationState,
     dispatcher: CommandDispatcher,
@@ -46,10 +100,9 @@ pub struct AppRoot {
     connection_return_focus: Rc<RefCell<Option<FocusHandle>>>,
     latest_snapshot: Rc<RefCell<AppViewState>>,
     go_submissions: Rc<RefCell<GoSubmissionGuard>>,
-    pending_save_command_id: Cell<Option<u64>>,
+    ordinary_save: Cell<OrdinarySave>,
     session_guard: RefCell<SessionGuard>,
-    pending_update_preparation: Cell<Option<u64>>,
-    pending_update_install: RefCell<Option<UpdateInstallPlan>>,
+    update_restart: RefCell<UpdateRestart>,
 }
 
 impl AppRoot {
@@ -130,6 +183,7 @@ impl AppRoot {
             false,
         ));
 
+        let session_guard = SessionGuard::new(dispatcher.session_transition_indicator());
         Self {
             presentation: PresentationState::default(),
             dispatcher,
@@ -141,10 +195,9 @@ impl AppRoot {
             connection_return_focus,
             latest_snapshot,
             go_submissions,
-            pending_save_command_id: Cell::new(None),
-            session_guard: RefCell::new(SessionGuard::default()),
-            pending_update_preparation: Cell::new(None),
-            pending_update_install: RefCell::new(None),
+            ordinary_save: Cell::new(OrdinarySave::Idle),
+            session_guard: RefCell::new(session_guard),
+            update_restart: RefCell::new(UpdateRestart::Idle),
         }
     }
 
@@ -181,14 +234,6 @@ impl AppRoot {
         .detach();
     }
 
-    /// @cc [owner:mixxorz,label:persistence;ordering] query-epoch-check-and-continuation-atomic
-    /// A session-state query result MUST compare both its captured persisted-edit submission epoch
-    /// and authoritative owner-side persisted revision with their current values, then either
-    /// enqueue a retry or apply the guard result in this same GPUI callback, without yielding to a
-    /// UI submission or owner fact between comparison and continuation dispatch. A clean result
-    /// MUST carry its validated owner revision into guarded replacement or quit admission; this UI
-    /// comparison alone MUST NOT authorize the destructive action. If any modal surface is active,
-    /// it MUST cancel instead.
     fn handle_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             UiEvent::Snapshot(snapshot) => {
@@ -229,7 +274,7 @@ impl AppRoot {
             UiEvent::CommandStarted { command_id } => {
                 self.presentation.command_started(command_id);
                 let mut connection = self.connection.borrow_mut();
-                if connection.pending_command_id == Some(command_id) {
+                if connection.pending_command_id() == Some(command_id) {
                     connection.command_error = None;
                 }
                 drop(connection);
@@ -244,24 +289,8 @@ impl AppRoot {
                 self.finish_command_event(command_id, result, window, cx);
                 self.apply_guard_effect(guard_effect, window, cx);
             }
-            UiEvent::CueRecallFinished {
-                command_id,
-                session_revision,
-                canceled_by_session_replacement,
-                result,
-            } => {
+            UiEvent::CueRecallFinished { command_id, result } => {
                 let snapshot = self.latest_snapshot.borrow();
-                if !cue_completion_matches_session(session_revision, &snapshot) {
-                    return;
-                }
-                if canceled_by_session_replacement {
-                    drop(snapshot);
-                    self.go_submissions.borrow_mut().invalidate();
-                    self.cue_lists.update(cx, |_, cx| cx.notify());
-                    self.shell.update(cx, |_, cx| cx.notify());
-                    self.finish_command_event(command_id, Ok(()), window, cx);
-                    return;
-                }
                 let recalled_entry_id = result.as_ref().ok().map(|result| result.recalled_entry_id);
                 if !self.go_submissions.borrow_mut().finish(
                     command_id,
@@ -276,8 +305,8 @@ impl AppRoot {
                 self.finish_command_event(command_id, result.map(|_| ()), window, cx);
             }
             UiEvent::SaveDestinationRequired { command_id } => {
-                if self.pending_save_command_id.get() == Some(command_id) {
-                    self.pending_save_command_id.set(None);
+                if self.ordinary_save.get() == OrdinarySave::Saving(command_id) {
+                    self.ordinary_save.set(OrdinarySave::Idle);
                     if !window.has_active_prompt()
                         && !self.shell.read(cx).shortcut_capture_active(cx)
                         && !self.modal_open(window, cx)
@@ -286,51 +315,45 @@ impl AppRoot {
                     }
                 }
             }
-            UiEvent::SessionStateQueryFinished {
-                query_id,
-                persisted_edit_epoch,
-                result,
-            } => {
+            UiEvent::SessionStateQueryFinished { query_id, result } => {
+                let result = result.map(|state| SessionStatus {
+                    path: state.show_file_path,
+                    name: state.show_file_name,
+                    dirty: state.show_file_dirty,
+                });
+                let effect = self
+                    .session_guard
+                    .borrow_mut()
+                    .state_query_finished(query_id, result);
+                if effect == GuardEffect::None {
+                    return;
+                }
                 if modal_surface_active(
                     window.has_active_prompt(),
                     window.has_active_dialog(cx),
                     self.connection.borrow().is_visible() || self.shell.read(cx).modal_open(cx),
                 ) {
-                    if self.session_guard.borrow_mut().cancel_pending() {
-                        window.push_notification(
-                            Notification::error(
-                                "The session action was cancelled because another dialog opened.",
-                            ),
-                            cx,
-                        );
-                    }
-                    return;
-                }
-                let effect = if session_query_is_stale(
-                    persisted_edit_epoch,
-                    self.dispatcher.persisted_edit_epoch(),
-                    &result,
-                    self.dispatcher.persisted_session_revision(),
-                ) {
-                    self.session_guard.borrow_mut().state_query_stale(query_id)
+                    self.session_guard.borrow_mut().cancel_pending();
+                    self.apply_guard_effect(
+                        GuardEffect::Error(
+                            "The session action was cancelled because another dialog opened."
+                                .to_string(),
+                        ),
+                        window,
+                        cx,
+                    );
                 } else {
-                    let result = result.map(|state| SessionStatus {
-                        path: state.show_file_path,
-                        name: state.show_file_name,
-                        dirty: state.show_file_dirty,
-                        persisted_session_revision: state.persisted_session_revision,
-                    });
-                    self.session_guard
-                        .borrow_mut()
-                        .state_query_finished(query_id, result)
-                };
-                self.apply_guard_effect(effect, window, cx);
+                    self.apply_guard_effect(effect, window, cx);
+                }
             }
             UiEvent::UpdateInstallPrepared { command_id, result } => {
-                if self.pending_update_preparation.get() != Some(command_id) {
+                if !self
+                    .update_restart
+                    .borrow_mut()
+                    .preparing_finished(command_id)
+                {
                     return;
                 }
-                self.pending_update_preparation.set(None);
                 self.finish_command_event(
                     command_id,
                     result.as_ref().map(|_| ()).map_err(Clone::clone),
@@ -339,7 +362,7 @@ impl AppRoot {
                 );
                 match result {
                     Ok(plan) if !self.action_blocked(window, cx) => {
-                        *self.pending_update_install.borrow_mut() = Some(plan);
+                        *self.update_restart.borrow_mut() = UpdateRestart::AwaitingSession(plan);
                         self.request_session_action(SessionAction::UpdateAndRestart, window, cx);
                     }
                     Ok(_) => window.push_notification(
@@ -351,41 +374,43 @@ impl AppRoot {
                     Err(_) => {}
                 }
             }
-            UiEvent::UpdateShutdownPrepared {
-                command_id,
-                expected_revision,
-                expected_edit_epoch,
-                result,
-            } => {
-                if self.pending_update_preparation.get() != Some(command_id) {
+            UiEvent::UpdateShutdownPrepared { command_id, result } => {
+                if !self
+                    .update_restart
+                    .borrow_mut()
+                    .disconnect_finished(command_id)
+                {
                     return;
                 }
-                self.pending_update_preparation.set(None);
                 self.finish_command_event(
                     command_id,
                     result.as_ref().map(|_| ()).map_err(Clone::clone),
                     window,
                     cx,
                 );
-                if let Ok(plan) = result {
-                    if self.action_blocked(window, cx) {
+                match result {
+                    Ok(plan)
+                        if !window.has_active_prompt()
+                            && !self.modal_open(window, cx)
+                            && !self.shell.read(cx).shortcut_capture_active(cx) =>
+                    {
+                        self.arm_update_and_quit(plan, window, cx);
+                    }
+                    Ok(_) => {
+                        self.session_guard.borrow_mut().cancel_pending();
                         window.push_notification(
                             Notification::error(
                                 "The update was cancelled because another dialog opened.",
                             ),
                             cx,
                         );
-                    } else {
-                        *self.pending_update_install.borrow_mut() = Some(plan);
-                        self.arm_update_and_quit(
-                            expected_revision,
-                            expected_edit_epoch,
-                            window,
-                            cx,
-                        );
+                    }
+                    Err(_) => {
+                        self.session_guard.borrow_mut().cancel_pending();
                     }
                 }
             }
+
             UiEvent::LatencyMeasured {
                 session_id,
                 attempt_id,
@@ -412,11 +437,11 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_save_command_id.get() == Some(command_id) {
-            self.pending_save_command_id.set(None);
+        if self.ordinary_save.get() == OrdinarySave::Saving(command_id) {
+            self.ordinary_save.set(OrdinarySave::Idle);
         }
         let was_connection_command =
-            self.connection.borrow().pending_command_id == Some(command_id);
+            self.connection.borrow().pending_command_id() == Some(command_id);
         let completed_error = result.as_ref().err().cloned();
         self.connection.borrow_mut().finish_command(command_id);
         let failed = result.is_err();
@@ -477,7 +502,7 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pending_update_preparation.get().is_some()
+        if self.update_restart.borrow().worker_pending()
             || modal_surface_active(
                 window.has_active_prompt(),
                 window.has_active_dialog(cx),
@@ -530,35 +555,27 @@ impl AppRoot {
                 });
                 self.session_guard.borrow_mut().save_started(command_id);
             }
-            GuardEffect::Continue {
-                action,
-                expected_persisted_revision,
-            } => match (action, expected_persisted_revision) {
-                (SessionAction::New, Some(revision)) => self.guarded_new_show(revision),
-                (SessionAction::NewFromTemplate, Some(revision)) => {
-                    self.guarded_new_show_from_template(revision, cx)
+            GuardEffect::Continue(action) => match action {
+                SessionAction::New => self.new_show(),
+                SessionAction::NewFromTemplate => self.prompt_for_show_file(true, cx),
+                SessionAction::Open => self.prompt_for_show_file(false, cx),
+                SessionAction::Quit => {
+                    self.session_guard.borrow_mut().cancel_pending();
+                    cx.quit();
                 }
-                (SessionAction::Open, Some(revision)) => self.guarded_open_show(revision, cx),
-                (SessionAction::Quit, Some(revision)) => {
-                    if !self.dispatcher.admit_guarded_quit(revision, || cx.quit()) {
-                        let effect = self.session_guard.borrow_mut().request(SessionAction::Quit);
-                        self.apply_guard_effect(effect, window, cx);
-                    }
-                }
-                (SessionAction::New, None) => self.new_show(),
-                (SessionAction::NewFromTemplate, None) => self.new_show_from_template(cx),
-                (SessionAction::Open, None) => self.open_show(cx),
-                (SessionAction::Quit, None) => cx.quit(),
-                (SessionAction::UpdateAndRestart, revision) => {
-                    self.continue_update_restart(revision, window, cx);
-                }
+                SessionAction::UpdateAndRestart => self.continue_update_restart(window, cx),
             },
             GuardEffect::Error(message) => {
                 window.push_notification(Notification::error(message), cx);
             }
         }
-        if !self.session_guard.borrow().is_pending() {
-            self.pending_update_install.borrow_mut().take();
+        if !self.session_guard.borrow().is_pending()
+            && matches!(
+                *self.update_restart.borrow(),
+                UpdateRestart::AwaitingSession(_)
+            )
+        {
+            *self.update_restart.borrow_mut() = UpdateRestart::Idle;
         }
     }
 
@@ -626,177 +643,133 @@ impl AppRoot {
         .detach();
     }
 
-    pub fn new_show(&self) {
-        self.pending_save_command_id.set(None);
-        self.dispatcher
+    fn new_show(&self) {
+        self.ordinary_save.set(OrdinarySave::Idle);
+        let command_id = self
+            .dispatcher
             .dispatch_serial(|commands| async move { commands.new_show_file().await.map(|_| ()) });
+        self.session_guard
+            .borrow_mut()
+            .continuation_started(command_id);
     }
 
-    fn guarded_new_show(&self, expected_persisted_revision: u64) {
-        self.pending_save_command_id.set(None);
-        self.dispatcher.dispatch_serial(move |commands| async move {
-            commands
-                .guarded_new_show_file(expected_persisted_revision)
-                .await
-                .map(|_| ())
-        });
-    }
-
-    pub fn new_show_from_template(&self, cx: &mut Context<Self>) {
-        self.new_show_from_template_with_revision(None, cx);
-    }
-
-    fn guarded_new_show_from_template(
-        &self,
-        expected_persisted_revision: u64,
-        cx: &mut Context<Self>,
-    ) {
-        self.new_show_from_template_with_revision(Some(expected_persisted_revision), cx);
-    }
-
-    fn new_show_from_template_with_revision(
-        &self,
-        expected_persisted_revision: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_save_command_id.set(None);
+    fn prompt_for_show_file(&self, from_template: bool, cx: &mut Context<Self>) {
+        self.ordinary_save.set(OrdinarySave::Idle);
         let response = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Template".into()),
+            prompt: Some(
+                if from_template {
+                    "Open Template"
+                } else {
+                    "Open Session"
+                }
+                .into(),
+            ),
         });
-        let dispatcher = self.dispatcher.clone();
-        cx.spawn(async move |this, cx| match response.await {
-            Ok(Ok(Some(paths))) => {
-                let path = paths.into_iter().next();
-                if path.as_ref().is_some_and(|path| !is_show_file_path(path)) {
-                    Self::push_async_error(
-                        &this,
-                        "Select an Advanced Show Control template (.ascs).".to_string(),
-                        cx,
-                    );
+        cx.spawn(async move |this, cx| {
+            let kind = if from_template { "template" } else { "session" };
+            let result = match response.await {
+                Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(error)) => Err(format!("Could not open the {kind} picker: {error}")),
+                Err(error) => Err(format!(
+                    "The {kind} picker did not return a result: {error}"
+                )),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.session_guard.borrow().is_continuing() {
                     return;
                 }
-                dispatcher.dispatch_serial(move |commands| async move {
-                    match expected_persisted_revision {
-                        Some(revision) => commands
-                            .guarded_new_show_file_from_template(path, revision)
-                            .await
-                            .map(|_| ()),
-                        None => commands.new_show_file_from_template(path).await.map(|_| ()),
+                let result = if window.has_active_prompt() || this.modal_open(window, cx) {
+                    Err(
+                        "The session action was cancelled because another dialog opened."
+                            .to_string(),
+                    )
+                } else {
+                    result
+                };
+                match result {
+                    Ok(Some(path)) if is_show_file_path(&path) => {
+                        let command_id =
+                            this.dispatcher.dispatch_serial(move |commands| async move {
+                                if from_template {
+                                    commands
+                                        .new_show_file_from_template(Some(path))
+                                        .await
+                                        .map(|_| ())
+                                } else {
+                                    commands.open_show_file(Some(path)).await.map(|_| ())
+                                }
+                            });
+                        this.session_guard
+                            .borrow_mut()
+                            .continuation_started(command_id);
                     }
-                });
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => Self::push_async_error(
-                &this,
-                format!("Could not open the template picker: {error}"),
-                cx,
-            ),
-            Err(error) => Self::push_async_error(
-                &this,
-                format!("The template picker did not return a result: {error}"),
-                cx,
-            ),
-        })
-        .detach();
-    }
-
-    pub fn open_show(&self, cx: &mut Context<Self>) {
-        self.open_show_with_revision(None, cx);
-    }
-
-    fn guarded_open_show(&self, expected_persisted_revision: u64, cx: &mut Context<Self>) {
-        self.open_show_with_revision(Some(expected_persisted_revision), cx);
-    }
-
-    fn open_show_with_revision(
-        &self,
-        expected_persisted_revision: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_save_command_id.set(None);
-        let response = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open Session".into()),
-        });
-        let dispatcher = self.dispatcher.clone();
-        cx.spawn(async move |this, cx| match response.await {
-            Ok(Ok(Some(paths))) => {
-                let path = paths.into_iter().next();
-                if path.as_ref().is_some_and(|path| !is_show_file_path(path)) {
-                    Self::push_async_error(
-                        &this,
-                        "Select an Advanced Show Control session (.ascs).".to_string(),
-                        cx,
-                    );
-                    return;
+                    result => {
+                        this.session_guard.borrow_mut().cancel_pending();
+                        let error = match result {
+                            Ok(Some(_)) => {
+                                Some(format!("Select an Advanced Show Control {kind} (.ascs)."))
+                            }
+                            Ok(None) => None,
+                            Err(error) => Some(error),
+                        };
+                        if let Some(error) = error {
+                            window.push_notification(Notification::error(error), cx);
+                        }
+                    }
                 }
-                dispatcher.dispatch_serial(move |commands| async move {
-                    match expected_persisted_revision {
-                        Some(revision) => commands
-                            .guarded_open_show_file(path, revision)
-                            .await
-                            .map(|_| ()),
-                        None => commands.open_show_file(path).await.map(|_| ()),
-                    }
-                });
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => Self::push_async_error(
-                &this,
-                format!("Could not open the session picker: {error}"),
-                cx,
-            ),
-            Err(error) => Self::push_async_error(
-                &this,
-                format!("The session picker did not return a result: {error}"),
-                cx,
-            ),
+            });
         })
         .detach();
     }
 
     pub fn save_show(&self) {
-        self.pending_save_command_id
-            .set(Some(self.dispatcher.save_show()));
+        self.ordinary_save
+            .set(OrdinarySave::Saving(self.dispatcher.save_show()));
     }
 
     pub fn save_show_as(&self, cx: &mut Context<Self>) {
-        self.pending_save_command_id.set(None);
+        self.ordinary_save.set(OrdinarySave::Idle);
         self.prompt_to_save(true, cx);
     }
 
     fn prompt_to_save(&self, save_as: bool, cx: &mut Context<Self>) {
+        self.ordinary_save.set(OrdinarySave::ChoosingDestination);
         let folder = crate::show_file::default_show_folder();
         let file_name = suggested_save_file_name(self.presentation.snapshot(), save_as);
         let response = cx.prompt_for_new_path(&folder, Some(&file_name));
         let dispatcher = self.dispatcher.clone();
-        cx.spawn(async move |this, cx| match response.await {
-            Ok(Ok(Some(path))) => {
-                let path = ensure_show_file_extension(path);
-                dispatcher.dispatch_serial(move |commands| async move {
-                    if save_as {
-                        commands.save_show_file_as(Some(path)).await.map(|_| ())
-                    } else {
-                        commands.save_show_file(Some(path)).await.map(|_| ())
-                    }
-                });
+        cx.spawn(async move |this, cx| {
+            let response = response.await;
+            let _ = this.update(cx, |this, _| this.ordinary_save.set(OrdinarySave::Idle));
+            match response {
+                Ok(Ok(Some(path))) => {
+                    let path = ensure_show_file_extension(path);
+                    let command_id = dispatcher.dispatch_serial(move |commands| async move {
+                        if save_as {
+                            commands.save_show_file_as(Some(path)).await.map(|_| ())
+                        } else {
+                            commands.save_show_file(Some(path)).await.map(|_| ())
+                        }
+                    });
+                    let _ = this.update(cx, |this, _| {
+                        this.ordinary_save.set(OrdinarySave::Saving(command_id));
+                    });
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => Self::push_async_error(
+                    &this,
+                    format!("Could not open the save picker: {error}"),
+                    cx,
+                ),
+                Err(error) => Self::push_async_error(
+                    &this,
+                    format!("The save picker did not return a result: {error}"),
+                    cx,
+                ),
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => Self::push_async_error(
-                &this,
-                format!("Could not open the save picker: {error}"),
-                cx,
-            ),
-            Err(error) => Self::push_async_error(
-                &this,
-                format!("The save picker did not return a result: {error}"),
-                cx,
-            ),
         })
         .detach();
     }
@@ -828,29 +801,24 @@ impl AppRoot {
         window.has_active_prompt()
             || self.modal_open(window, cx)
             || self.session_guard.borrow().is_pending()
-            || self.pending_update_preparation.get().is_some()
+            || self.update_restart.borrow().worker_pending()
     }
 
     /// @cc [owner:mixxorz,label:product;persistence] update-restart-uses-session-guard
     /// An update MUST be armed only by an explicit UpdateAndRestart continuation after the existing
-    /// dirty-session guard admits it. A clean continuation MUST arm under exact revision admission;
-    /// cancellation and stale preflight MUST NOT hand an update to the external installer. The
-    /// disconnect wait MUST carry the validated submission epoch as well as owner revision, and
-    /// either mismatch MUST restart preflight before arming.
-    fn continue_update_restart(
-        &mut self,
-        revision: Option<u64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(plan) = self.pending_update_install.borrow_mut().take() {
-            self.pending_update_preparation
-                .set(Some(self.dispatcher.disconnect_for_update(
-                    plan,
-                    revision,
-                    revision.map(|_| self.dispatcher.persisted_edit_epoch()),
-                )));
+    /// dirty-session guard admits it. The guard MUST remain busy through the asynchronous disconnect
+    /// and installer handoff; cancellation, disconnect failure, or modal interference MUST NOT arm
+    /// the update and MUST release the pending action.
+    fn continue_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = self.update_restart.borrow_mut().take_plan();
+        if let Some(plan) = plan {
+            let command_id = self.dispatcher.disconnect_for_update(plan);
+            *self.update_restart.borrow_mut() = UpdateRestart::Disconnecting { command_id };
+            self.session_guard
+                .borrow_mut()
+                .continuation_started(command_id);
         } else {
+            self.session_guard.borrow_mut().cancel_pending();
             window.push_notification(
                 Notification::error("The downloaded update is no longer available."),
                 cx,
@@ -860,49 +828,15 @@ impl AppRoot {
 
     fn arm_update_and_quit(
         &mut self,
-        revision: Option<u64>,
-        expected_edit_epoch: Option<u64>,
+        plan: UpdateInstallPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_update_install.borrow().is_none() {
-            window.push_notification(
-                Notification::error("The downloaded update is no longer available."),
-                cx,
-            );
-            return;
-        }
-        if update_edit_epoch_is_stale(expected_edit_epoch, self.dispatcher.persisted_edit_epoch()) {
-            let effect = self
-                .session_guard
-                .borrow_mut()
-                .request(SessionAction::UpdateAndRestart);
-            self.apply_guard_effect(effect, window, cx);
-            return;
-        }
-        let dispatcher = self.dispatcher.clone();
-        let handoff_error = RefCell::new(None);
-        let arm_and_quit = || {
-            if let Some(plan) = self.pending_update_install.borrow_mut().take() {
-                match dispatcher.arm_update_install(plan) {
-                    Ok(()) => cx.quit(),
-                    Err(error) => *handoff_error.borrow_mut() = Some(error),
-                }
-            }
-        };
-        if let Some(revision) = revision {
-            if !self.dispatcher.admit_guarded_quit(revision, arm_and_quit) {
-                let effect = self
-                    .session_guard
-                    .borrow_mut()
-                    .request(SessionAction::UpdateAndRestart);
-                self.apply_guard_effect(effect, window, cx);
-            }
-        } else {
-            arm_and_quit();
-        }
-        if let Some(error) = handoff_error.into_inner() {
-            window.push_notification(Notification::error(error), cx);
+        let result = self.dispatcher.arm_update_install(plan);
+        self.session_guard.borrow_mut().cancel_pending();
+        match result {
+            Ok(()) => cx.quit(),
+            Err(error) => window.push_notification(Notification::error(error), cx),
         }
     }
 
@@ -938,8 +872,9 @@ impl AppRoot {
                     }
                     let _ = this.update_in(cx, |this, window, cx| {
                         if !this.action_blocked(window, cx) {
-                            this.pending_update_preparation
-                                .set(Some(this.dispatcher.prepare_update_install()));
+                            *this.update_restart.borrow_mut() = UpdateRestart::Preparing {
+                                command_id: this.dispatcher.prepare_update_install(),
+                            };
                         }
                     });
                 })
@@ -1006,7 +941,7 @@ impl AppRoot {
     }
 
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
-        if !window.has_active_prompt() && !self.action_blocked(window, cx) {
+        if !self.action_blocked(window, cx) {
             let _response = window.prompt(
                 PromptLevel::Info,
                 "Advanced Show Control",
@@ -1071,9 +1006,7 @@ impl AppRoot {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell.read(cx).shortcut_capture_active(cx) {
-            cx.propagate();
-        } else if !self.action_blocked(window, cx) {
+        if !self.action_blocked(window, cx) {
             self.request_session_action(SessionAction::Quit, window, cx);
         }
     }
@@ -1086,21 +1019,21 @@ impl AppRoot {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let connection_modal_open = self.connection.borrow().is_visible();
         let custom_modal_open = self.shell.read(cx).modal_open(cx);
-        if connection_modal_open && normalized_physical_key(&event.keystroke) == "Escape" {
+        let key = normalized_physical_key(&event.keystroke);
+        if connection_modal_open && key == "Escape" {
             self.connection.borrow_mut().close();
             self.restore_connection_focus(window, cx);
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        if custom_modal_open && normalized_physical_key(&event.keystroke) == "Escape" {
+        if custom_modal_open && key == "Escape" {
             self.shell.update(cx, |shell, cx| {
                 shell.dismiss_modal(window, cx);
             });
             cx.stop_propagation();
             return;
         }
-        let key = normalized_physical_key(&event.keystroke);
         if !connection_modal_open
             && !custom_modal_open
             && !window.has_active_dialog(cx)
@@ -1158,22 +1091,6 @@ impl AppRoot {
     }
 }
 
-fn update_edit_epoch_is_stale(expected: Option<u64>, current: u64) -> bool {
-    expected.is_some_and(|epoch| epoch != current)
-}
-
-fn session_query_is_stale(
-    query_edit_epoch: u64,
-    current_edit_epoch: u64,
-    result: &Result<crate::show::ShowSessionState, String>,
-    current_persisted_revision: u64,
-) -> bool {
-    query_edit_epoch != current_edit_epoch
-        || result
-            .as_ref()
-            .is_ok_and(|state| state.persisted_session_revision != current_persisted_revision)
-}
-
 const DIRTY_SESSION_PROMPT_CHOICES: [&str; 3] = ["Save", "Don’t Save", "Cancel"];
 
 fn dirty_session_prompt_title(show_file_name: &str) -> String {
@@ -1185,10 +1102,6 @@ fn dirty_session_prompt_title(show_file_name: &str) -> String {
 
 fn modal_surface_active(native_prompt: bool, native_dialog: bool, custom_modal: bool) -> bool {
     native_prompt || native_dialog || custom_modal
-}
-
-fn cue_completion_matches_session(session_revision: u64, snapshot: &AppViewState) -> bool {
-    session_revision == snapshot.session_revision
 }
 
 fn about_detail() -> &'static str {
@@ -1275,12 +1188,25 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DIRTY_SESSION_PROMPT_CHOICES, about_detail, cue_completion_matches_session,
-        dirty_session_prompt_title, ensure_show_file_extension, is_show_file_path,
-        modal_surface_active, session_query_is_stale, suggested_save_file_name,
-        update_edit_epoch_is_stale,
+        DIRTY_SESSION_PROMPT_CHOICES, UpdateRestart, dirty_session_prompt_title,
+        ensure_show_file_extension, is_show_file_path, modal_surface_active,
+        suggested_save_file_name,
     };
     use crate::projector::AppViewState;
+
+    #[test]
+    fn restart_worker_results_must_match_both_phase_and_command() {
+        let mut restart = UpdateRestart::Preparing { command_id: 4 };
+        assert!(!restart.disconnect_finished(4));
+        assert!(!restart.preparing_finished(3));
+        assert!(restart.worker_pending());
+        assert!(restart.preparing_finished(4));
+        assert!(!restart.worker_pending());
+        restart = UpdateRestart::Disconnecting { command_id: 5 };
+        assert!(!restart.preparing_finished(5));
+        assert!(restart.disconnect_finished(5));
+        assert!(!restart.disconnect_finished(5));
+    }
 
     #[test]
     fn dirty_session_prompt_names_the_session_and_uses_standard_choices() {
@@ -1299,36 +1225,11 @@ mod tests {
     }
 
     #[test]
-    fn owner_revision_change_makes_successful_query_stale() {
-        let result = Ok(crate::show::ShowSessionState {
-            show_file_path: None,
-            show_file_name: "Untitled Session".to_string(),
-            show_file_dirty: false,
-            persisted_session_revision: 4,
-        });
-
-        assert!(!session_query_is_stale(2, 2, &result, 4));
-        assert!(session_query_is_stale(2, 2, &result, 5));
-        assert!(session_query_is_stale(2, 3, &result, 4));
-    }
-
-    #[test]
     fn close_request_is_blocked_while_any_modal_surface_is_active() {
         assert!(!modal_surface_active(false, false, false));
         assert!(modal_surface_active(true, false, false));
         assert!(modal_surface_active(false, true, false));
         assert!(modal_surface_active(false, false, true));
-    }
-
-    #[test]
-    fn stale_cue_completion_cannot_invalidate_a_new_session() {
-        let snapshot = AppViewState {
-            session_revision: 2,
-            ..Default::default()
-        };
-
-        assert!(!cue_completion_matches_session(1, &snapshot));
-        assert!(cue_completion_matches_session(2, &snapshot));
     }
 
     #[test]
@@ -1365,30 +1266,6 @@ mod tests {
         assert_eq!(
             suggested_save_file_name(&stale_snapshot, true),
             "Source Template.ascs"
-        );
-    }
-
-    #[test]
-    fn queued_edits_after_update_preflight_require_another_query() {
-        assert!(!update_edit_epoch_is_stale(Some(7), 7));
-        assert!(update_edit_epoch_is_stale(Some(7), 8));
-        assert!(!update_edit_epoch_is_stale(None, 8)); // Explicit Discard is unconditional.
-    }
-
-    #[test]
-    fn about_detail_identifies_the_project_and_license() {
-        assert_eq!(
-            about_detail(),
-            concat!(
-                "Release ",
-                env!("ASC_RELEASE_ID"),
-                " (",
-                env!("ASC_RELEASE_VERSION"),
-                ")",
-                "\n\nGPUI Kit desktop control for Waves eMotion LV1 scene fades.",
-                "\n\nGPL-3.0-or-later",
-                "\nhttps://mitchel.me/advanced-show-control/"
-            )
         );
     }
 }

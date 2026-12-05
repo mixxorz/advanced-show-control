@@ -17,7 +17,7 @@ use crate::scenes::policy::{RecallPolicyDecision, RecallPolicyInput, decide_scen
 use crate::settings::AppSettings;
 use crate::show::ShowLockoutReader;
 
-use super::{RecallSceneResult, SceneDocument, ScenesEvent, ScenesState};
+use super::{RecallSceneResult, SceneConfig, ScenesEvent, ScenesState};
 
 pub(super) const RECALL_QUEUE_CAPACITY: usize = 8;
 pub(super) const RECALL_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -120,7 +120,7 @@ enum InFlightPhase {
 struct InFlightRecall {
     request_id: Uuid,
     generation: u64,
-    result: RecallSceneResult,
+    scene: SceneState,
     phase: InFlightPhase,
 }
 
@@ -194,6 +194,34 @@ impl PendingSceneObservation {
     }
 }
 
+/// New observations replace the settling payload; taking/canceling consumes it exactly once.
+#[derive(Default)]
+enum ObservationSettle {
+    #[default]
+    Idle,
+    Settling(PendingSceneObservation),
+}
+
+impl ObservationSettle {
+    fn replace(&mut self, observation: PendingSceneObservation) {
+        *self = Self::Settling(observation);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Idle => None,
+            Self::Settling(observation) => Some(observation.settle_after),
+        }
+    }
+
+    fn take(&mut self) -> Option<PendingSceneObservation> {
+        match std::mem::take(self) {
+            Self::Idle => None,
+            Self::Settling(observation) => Some(observation),
+        }
+    }
+}
+
 struct LateCanceledObservation {
     generation: u64,
     dispatch_sequence: u64,
@@ -201,9 +229,34 @@ struct LateCanceledObservation {
     expires_at: Instant,
 }
 
+enum LateObservationState {
+    Retained(LateCanceledObservation),
+    Consumed,
+    Expired,
+}
+
+impl LateObservationState {
+    fn expire(&mut self, now: Instant) {
+        if matches!(self, Self::Retained(entry) if now >= entry.expires_at) {
+            *self = Self::Expired;
+        }
+    }
+
+    fn matches(&self, observation: &PendingSceneObservation) -> bool {
+        matches!(self, Self::Retained(entry)
+            if entry.generation == observation.generation
+                && observation.sequence > entry.dispatch_sequence
+                && entry.scene == observation.scene)
+    }
+
+    fn retained(&self) -> bool {
+        matches!(self, Self::Retained(_))
+    }
+}
+
 #[derive(Default)]
 struct LateCanceledObservations {
-    entries: VecDeque<LateCanceledObservation>,
+    entries: VecDeque<LateObservationState>,
 }
 
 impl LateCanceledObservations {
@@ -217,10 +270,7 @@ impl LateCanceledObservations {
         self.record(
             in_flight.generation,
             dispatch_sequence,
-            SceneState {
-                index: in_flight.result.lv1_scene_index,
-                name: in_flight.result.scene.scene_name,
-            },
+            in_flight.scene,
             Instant::now(),
         );
     }
@@ -236,29 +286,34 @@ impl LateCanceledObservations {
         if self.entries.len() == LATE_CANCELED_OBSERVATION_CAPACITY {
             self.entries.pop_front();
         }
-        self.entries.push_back(LateCanceledObservation {
-            generation,
-            dispatch_sequence,
-            scene,
-            expires_at: now + LATE_CANCELED_OBSERVATION_TTL,
-        });
+        self.entries
+            .push_back(LateObservationState::Retained(LateCanceledObservation {
+                generation,
+                dispatch_sequence,
+                scene,
+                expires_at: now + LATE_CANCELED_OBSERVATION_TTL,
+            }));
     }
 
     fn suppresses(&mut self, observation: &PendingSceneObservation, now: Instant) -> bool {
         self.purge(now);
-        let Some(index) = self.entries.iter().position(|entry| {
-            entry.generation == observation.generation
-                && observation.sequence > entry.dispatch_sequence
-                && entry.scene == observation.scene
-        }) else {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.matches(observation))
+        else {
             return false;
         };
+        self.entries[index] = LateObservationState::Consumed;
         self.entries.remove(index);
         true
     }
 
     fn purge(&mut self, now: Instant) {
-        self.entries.retain(|entry| entry.expires_at > now);
+        for entry in &mut self.entries {
+            entry.expire(now);
+        }
+        self.entries.retain(LateObservationState::retained);
     }
 
     fn clear(&mut self) {
@@ -284,7 +339,7 @@ pub(super) struct BeforeFadeHandoff {
 pub(super) struct RecallCoordinator {
     in_flight: Option<InFlightRecall>,
     waiting: VecDeque<QueuedRecall>,
-    pending_observation: Option<PendingSceneObservation>,
+    pending_observation: ObservationSettle,
     late_canceled_observations: LateCanceledObservations,
 }
 
@@ -296,15 +351,14 @@ impl RecallCoordinator {
         scene: SceneState,
         now: Instant,
     ) {
-        self.pending_observation = Some(PendingSceneObservation::new(
-            generation, sequence, scene, now,
-        ));
+        self.pending_observation
+            .replace(PendingSceneObservation::new(
+                generation, sequence, scene, now,
+            ));
     }
 
     pub fn pending_observation_deadline(&self) -> Option<Instant> {
-        self.pending_observation
-            .as_ref()
-            .map(|observation| observation.settle_after)
+        self.pending_observation.deadline()
     }
 
     pub fn take_pending_observation(&mut self) -> Option<PendingSceneObservation> {
@@ -312,7 +366,7 @@ impl RecallCoordinator {
     }
 
     pub fn clear_pending_observation(&mut self) {
-        self.pending_observation = None;
+        self.pending_observation = ObservationSettle::Idle;
     }
 
     pub fn clear_late_observations(&mut self) {
@@ -506,7 +560,7 @@ impl RecallCoordinator {
      * reply into a failure.
      */
     pub fn cancel(&mut self, reason: &str, emit_log: bool) -> bool {
-        self.pending_observation = None;
+        self.pending_observation = ObservationSettle::Idle;
         let in_flight = self.in_flight.take();
         let had_in_flight = in_flight.is_some();
         if let Some(in_flight) = in_flight {
@@ -579,7 +633,7 @@ impl RecallCoordinator {
         } else {
             let same_scene_repeat_delay =
                 Duration::from_millis(settings.same_scene_recall_threshold_ms);
-            (!recall_state.accepts(&observation.scene, same_scene_repeat_delay))
+            (!recall_state.accepts_at(&observation.scene, Instant::now(), same_scene_repeat_delay))
                 .then(|| "scene not accepted by recall policy".to_string())
         };
         if let Some(reason) = skipped_reason.as_deref()
@@ -643,48 +697,30 @@ impl RecallCoordinator {
         } else {
             decide_scene_recall(RecallPolicyInput {
                 recalled_scene: observation.scene.clone(),
-                lv1_snapshot: lv1_snapshot.clone(),
+                lv1_snapshot,
                 lockout: lockout.current(),
-                scene_config: scene_config.clone(),
+                scene_config,
             })
         };
         let blocked = matches!(&decision, RecallPolicyDecision::Blocked { .. });
         let scene_label = scene_label(&observation.scene);
 
         match decision {
-            RecallPolicyDecision::Start(initial_fade_config) => {
-                let (fade_config, readiness, queued_readiness) = if let Some(queue_readiness) =
-                    queue_readiness
-                {
-                    let current_lockout = lockout.current();
-                    let RecallPolicyDecision::Start(fade_config) =
-                        decide_scene_recall(RecallPolicyInput {
-                            recalled_scene: observation.scene.clone(),
-                            lv1_snapshot,
-                            lockout: current_lockout,
-                            scene_config,
-                        })
-                    else {
-                        self.cancel(
-                            if current_lockout {
-                                "lockout was enabled"
-                            } else {
-                                "LV1 recall readiness was lost"
-                            },
-                            true,
-                        );
+            RecallPolicyDecision::Start(fade_config) => {
+                let (readiness, queued_readiness) = if let Some(queue_readiness) = queue_readiness {
+                    if lockout.current() {
+                        self.cancel("lockout was enabled", true);
                         return None;
-                    };
+                    }
                     let Some((readiness, completion)) =
                         self.prepare_readiness(queue_readiness, Instant::now())
                     else {
                         self.cancel("LV1 recall readiness was lost", true);
                         return None;
                     };
-                    (fade_config, readiness, Some((queue_readiness, completion)))
+                    (readiness, Some((queue_readiness, completion)))
                 } else {
                     (
-                        initial_fade_config,
                         RecallReadinessRequest::detached(Instant::now() + RECALL_READINESS_TIMEOUT),
                         None,
                     )
@@ -823,12 +859,12 @@ impl RecallCoordinator {
         &mut self,
         admission: PendingRecallAdmission,
         lockout: &ShowLockoutReader,
-        scene_document: &SceneDocument,
+        scene_configs: &[SceneConfig],
         snapshot: &Lv1StateSnapshot,
     ) -> bool {
         if let Err(error) = validate_explicit_recall(
             lockout,
-            scene_document,
+            scene_configs,
             snapshot,
             admission.internal_scene_id,
         ) {
@@ -891,12 +927,12 @@ impl RecallCoordinator {
         dispatch: PendingRecallDispatch,
         generation: u64,
         lockout: &ShowLockoutReader,
-        scene_document: &SceneDocument,
+        scene_configs: &[SceneConfig],
         snapshot: &Lv1StateSnapshot,
     ) -> Result<PreparedRecallDispatch, ()> {
         match validate_explicit_recall(
             lockout,
-            scene_document,
+            scene_configs,
             snapshot,
             dispatch.queued.internal_scene_id,
         ) {
@@ -947,7 +983,10 @@ impl RecallCoordinator {
         self.in_flight = Some(InFlightRecall {
             request_id: prepared.queued.request_id,
             generation: prepared.generation,
-            result: prepared.result.clone(),
+            scene: SceneState {
+                index: prepared.result.lv1_scene_index,
+                name: prepared.result.scene.scene_name.clone(),
+            },
             phase: InFlightPhase::AwaitingObservation {
                 dispatch_sequence: dispatch.scene_observation_sequence,
                 deadline: Instant::now() + RECALL_READINESS_TIMEOUT,
@@ -991,8 +1030,7 @@ impl RecallCoordinator {
         };
         (observation.generation == in_flight.generation
             && observation.sequence > dispatch_sequence
-            && observation.scene.index == in_flight.result.lv1_scene_index
-            && observation.scene.name == in_flight.result.scene.scene_name)
+            && observation.scene == in_flight.scene)
             .then_some(QueueReadiness {
                 request_id: in_flight.request_id,
                 generation: in_flight.generation,
@@ -1130,13 +1168,13 @@ pub(super) async fn send_fade_checked(
 
 fn validate_explicit_recall(
     lockout: &ShowLockoutReader,
-    scene_document: &SceneDocument,
+    scene_configs: &[SceneConfig],
     lv1_snapshot: &Lv1StateSnapshot,
     internal_scene_id: Uuid,
 ) -> Result<RecallSceneResult, AppCommandError> {
     crate::scenes::validate_recall_scene_request(
         lockout.current(),
-        scene_document,
+        scene_configs,
         lv1_snapshot,
         internal_scene_id,
     )
@@ -1201,23 +1239,14 @@ fn fresh_scene_timeout(scene: &SceneState) -> AppCommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenes::{SceneConfig, SceneScopeToggles};
 
     fn in_flight(request_id: Uuid, phase: InFlightPhase) -> InFlightRecall {
         InFlightRecall {
             request_id,
             generation: 1,
-            result: RecallSceneResult {
-                scene: SceneConfig {
-                    internal_scene_id: Uuid::new_v4(),
-                    scene_index: Some(1),
-                    scene_name: "Intro".to_string(),
-                    duration_ms: 1_000,
-                    channel_configs: Vec::new(),
-                    scoped_channels: Vec::new(),
-                    scope_toggles: SceneScopeToggles::default(),
-                },
-                lv1_scene_index: 1,
+            scene: SceneState {
+                index: 1,
+                name: "Intro".to_string(),
             },
             phase,
         }
@@ -1279,6 +1308,57 @@ mod tests {
             Err(AppCommandError::CommandFailed(message))
                 if message == "timed out waiting for fresh LV1 scene to match recalled scene 1: Intro"
         ));
+    }
+
+    #[test]
+    fn newer_observation_restarts_settle_and_is_consumed_once() {
+        let now = Instant::now();
+        let mut coordinator = RecallCoordinator::default();
+        coordinator.observe_scene(
+            1,
+            10,
+            SceneState {
+                index: 1,
+                name: "Intro".into(),
+            },
+            now,
+        );
+        let later = now + Duration::from_millis(10);
+        coordinator.observe_scene(
+            1,
+            11,
+            SceneState {
+                index: 2,
+                name: "Verse".into(),
+            },
+            later,
+        );
+
+        assert_eq!(
+            coordinator.pending_observation_deadline(),
+            Some(later + SCENE_CHANGED_SETTLE_DELAY)
+        );
+        let observation = coordinator.take_pending_observation().unwrap();
+        assert_eq!(observation.scene.index, 2);
+        assert_eq!(observation.sequence, 11);
+        assert!(coordinator.take_pending_observation().is_none());
+    }
+
+    #[test]
+    fn late_observation_is_consumed_once_and_expires_at_the_boundary() {
+        let now = Instant::now();
+        let scene = SceneState {
+            index: 1,
+            name: "Intro".into(),
+        };
+        let observation = PendingSceneObservation::new(1, 11, scene.clone(), now);
+        let mut canceled = LateCanceledObservations::default();
+        canceled.record(1, 10, scene.clone(), now);
+        assert!(canceled.suppresses(&observation, now));
+        assert!(!canceled.suppresses(&observation, now));
+
+        canceled.record(1, 10, scene, now);
+        assert!(!canceled.suppresses(&observation, now + LATE_CANCELED_OBSERVATION_TTL));
     }
 
     #[test]

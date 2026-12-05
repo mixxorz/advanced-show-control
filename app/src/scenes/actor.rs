@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -175,6 +174,90 @@ fn build_scenes_actor_with_before_fade_handoff(
     (handle, task, peers)
 }
 
+#[derive(Clone, Copy)]
+enum CommandStream {
+    Open,
+    Closed,
+}
+
+impl CommandStream {
+    fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+    fn close(&mut self) {
+        *self = Self::Closed;
+    }
+}
+
+#[derive(Default)]
+enum StoreState {
+    #[default]
+    Idle,
+    Fetching(PendingSnapshotOperation),
+}
+
+impl StoreState {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+    fn fetching(&mut self) -> &mut PendingSnapshotOperation {
+        match self {
+            Self::Fetching(operation) => operation,
+            Self::Idle => unreachable!("store is idle"),
+        }
+    }
+    fn take(&mut self) -> Option<PendingSnapshotOperation> {
+        match std::mem::take(self) {
+            Self::Idle => None,
+            Self::Fetching(operation) => Some(operation),
+        }
+    }
+}
+
+#[derive(Default)]
+enum LagRecoveryState {
+    #[default]
+    Idle,
+    Refreshing(PendingLagRecovery),
+}
+
+impl LagRecoveryState {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+    fn refreshing(&mut self) -> &mut PendingLagRecovery {
+        match self {
+            Self::Refreshing(operation) => operation,
+            Self::Idle => unreachable!("recovery is idle"),
+        }
+    }
+    fn take(&mut self) -> Option<PendingLagRecovery> {
+        match std::mem::take(self) {
+            Self::Idle => None,
+            Self::Refreshing(operation) => Some(operation),
+        }
+    }
+}
+
+#[derive(Default)]
+enum SceneCommandLane {
+    #[default]
+    Ready,
+    Deferred(ScenesCommand),
+}
+
+impl SceneCommandLane {
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+    fn take(&mut self) -> Option<ScenesCommand> {
+        match std::mem::take(self) {
+            Self::Ready => None,
+            Self::Deferred(command) => Some(command),
+        }
+    }
+}
+
 /**
  * @cc [owner:mixxorz,label:safety] event-bus-lag-fails-closed
  * On event-bus lag, the actor MUST synchronously drain queued facts, reconcile the active
@@ -214,15 +297,14 @@ async fn run_scenes_actor(task: ScenesTask) {
     let mut scene_library_status = SceneLibraryStatus::AwaitingPeers;
     let mut recall_state = ScenesState::default();
     let mut cues = crate::cue_lists::operations::CueLists::new(event_bus.clone());
-    let mut cue_commands_open = true;
-    let mut retained_cue_commands = VecDeque::new();
-    let mut scene_commands_open = true;
-    let mut held_scene_command: Option<ScenesCommand> = None;
+    let mut cue_commands_open = CommandStream::Open;
+    let mut scene_commands_open = CommandStream::Open;
+    let mut held_scene_command = SceneCommandLane::Ready;
     let mut recall_coordinator = RecallCoordinator::default();
     let mut settings = event_bus.state().borrow().settings.clone();
-    let mut lockout_open = true;
-    let mut pending_snapshot: Option<PendingSnapshotOperation> = None;
-    let mut pending_lag_recovery: Option<PendingLagRecovery> = None;
+    let mut lockout_open = CommandStream::Open;
+    let mut pending_snapshot = StoreState::Idle;
+    let mut pending_lag_recovery = LagRecoveryState::Idle;
     let mut pending_recall: Option<PendingRecallOperation> = None;
     let mut scene_list_revision = 0_u64;
 
@@ -241,7 +323,7 @@ async fn run_scenes_actor(task: ScenesTask) {
     // - Configurable repeat delay (500 ms default): Prevents the same scene from triggering two
     //                         consecutive recalls if a bounce or duplicate event arrives.
     loop {
-        if !scene_commands_open && !cue_commands_open {
+        if !scene_commands_open.is_open() && !cue_commands_open.is_open() {
             break;
         }
         let scene_ids: Vec<_> = recall_state
@@ -340,7 +422,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                             continue;
                         }
                     }
-                    Ok(AppEvent::Lv1 { generation: event_generation, event: Lv1Event::SceneChanged(SceneObservation { sequence, scene }) }) if scene_library_status == SceneLibraryStatus::Ready && accepts_scene_observation_generation(event_generation, active_generation) => {
+                    Ok(AppEvent::Lv1 { generation: event_generation, event: Lv1Event::SceneChanged(SceneObservation { sequence, scene }) }) if scene_library_status == SceneLibraryStatus::Ready && event_generation == active_generation => {
                         recall_coordinator.observe_scene(event_generation, sequence, scene, tokio::time::Instant::now());
                         #[cfg(test)]
                         if let Some(observer) = pending_scene_observer.take() {
@@ -351,7 +433,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                         settings = updated_settings;
                     }
                     Ok(AppEvent::Lv1 { generation: event_generation, event: Lv1Event::Disconnected { .. } }) if event_generation == active_generation => {
-                        pending_lag_recovery = None;
+                        pending_lag_recovery = LagRecoveryState::Idle;
                         cancel_pending_recall(
                             pending_recall.take(),
                             &mut recall_coordinator,
@@ -375,7 +457,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                         );
                     }
                     Ok(AppEvent::Runtime(crate::runtime::events::RuntimeLifecycleEvent::ActiveGenerationChanged { generation: event_generation })) if event_generation != active_generation => {
-                        pending_lag_recovery = None;
+                        pending_lag_recovery = LagRecoveryState::Idle;
                         cancel_pending_recall(
                             pending_recall.take(),
                             &mut recall_coordinator,
@@ -433,12 +515,12 @@ async fn run_scenes_actor(task: ScenesTask) {
                         pending_lag_recovery = peers
                             .handles(active_generation)
                             .map(|handles| {
-                                PendingLagRecovery::new(
+                                LagRecoveryState::Refreshing(PendingLagRecovery::new(
                                     active_generation,
                                     scene_list_revision,
                                     handles.lv1,
-                                )
-                            });
+                                ))
+                            }).unwrap_or_default();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         recall_coordinator.cancel("scene recall event stream closed", true);
@@ -447,12 +529,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                     }
                 }
             }
-            command = async {
-                match retained_cue_commands.pop_front() {
-                    Some(command) => Some(command),
-                    None => cue_commands.recv().await,
-                }
-            }, if pending_snapshot.is_none() && pending_recall.is_none() && cue_commands_open && !cues.recall_pending() => {
+            command = cue_commands.recv(), if pending_snapshot.is_idle() && pending_recall.is_none() && cue_commands_open.is_open() && !cues.recall_pending() => {
                 match command {
                     Some(crate::cue_lists::CueListsCommand::RecallCuedCue { reply }) => {
                         if let Some(command) = cues.begin_recall(reply) {
@@ -474,7 +551,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                             ));
                         }
                     }
-                    Some(crate::cue_lists::CueListsCommand::Shutdown) | None => cue_commands_open = false,
+                    Some(crate::cue_lists::CueListsCommand::Shutdown) | None => cue_commands_open.close(),
                     Some(command) => cues.dispatch(command, recall_state.scene_configs()),
                 }
             }
@@ -484,12 +561,12 @@ async fn run_scenes_actor(task: ScenesTask) {
                     Some(command) => Some(command),
                     None => command_rx.recv().await,
                 }
-            }, if scene_commands_open && ((pending_snapshot.is_none() && pending_recall.is_none()) || held_scene_command.is_none()) => {
+            }, if scene_commands_open.is_open() && ((pending_snapshot.is_idle() && pending_recall.is_none()) || held_scene_command.is_ready()) => {
                 let Some(command) = command else {
-                    scene_commands_open = false;
+                    scene_commands_open.close();
                     continue;
                 };
-                if pending_snapshot.is_some() || pending_recall.is_some() {
+                if !pending_snapshot.is_idle() || pending_recall.is_some() {
                     if matches!(command, ScenesCommand::Shutdown) {
                         if let Some(operation) = pending_snapshot.take() {
                             operation.cancel("Store scene blocked: Scenes actor stopped");
@@ -501,23 +578,8 @@ async fn run_scenes_actor(task: ScenesTask) {
                         );
                         break;
                     }
-                    if !matches!(
-                        command,
-                        ScenesCommand::ReplaceSessionDocument { .. }
-                            | ScenesCommand::GuardedReplaceSessionDocument { .. }
-                    ) || (pending_snapshot.is_none() && pending_recall.is_none())
-                    {
-                        held_scene_command = Some(command);
-                        continue;
-                    }
-                    if let Some(operation) = pending_snapshot.take() {
-                        operation.cancel("Store scene canceled: session was replaced");
-                    }
-                    cancel_pending_recall(
-                        pending_recall.take(),
-                        &mut recall_coordinator,
-                        "session was replaced",
-                    );
+                    held_scene_command = SceneCommandLane::Deferred(command);
+                    continue;
                 }
                 let command = match command {
                     ScenesCommand::GetSessionDocument { reply } => {
@@ -532,39 +594,10 @@ async fn run_scenes_actor(task: ScenesTask) {
                                 &replacement,
                                 &mut recall_coordinator,
                                 &mut cues,
-                                &mut cue_commands,
-                                &mut retained_cue_commands,
                                 &mut recall_state,
                                 &event_bus,
                                 active_generation,
                             )
-                        }).await.unwrap_or_else(|| Err("LV1 generation is no longer current".into()));
-                        let _ = reply.send(result);
-                        continue;
-                    }
-                    ScenesCommand::GuardedReplaceSessionDocument {
-                        replacement,
-                        expected_generation,
-                        expected_persisted_revision,
-                        reply,
-                    } => {
-                        let result = runtime_generation.if_current(expected_generation, || {
-                            event_bus
-                                .admit_persisted_session_revision(expected_persisted_revision, || {
-                                    commit_session_replacement(
-                                        &replacement,
-                                        &mut recall_coordinator,
-                                        &mut cues,
-                                        &mut cue_commands,
-                                        &mut retained_cue_commands,
-                                        &mut recall_state,
-                                        &event_bus,
-                                        active_generation,
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    Err("Session action cancelled because the current session changed. Try again.".into())
-                                })
                         }).await.unwrap_or_else(|| Err("LV1 generation is no longer current".into()));
                         let _ = reply.send(result);
                         continue;
@@ -598,7 +631,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                             }
                             continue;
                         };
-                        pending_snapshot = Some(PendingSnapshotOperation::store(
+                        pending_snapshot = StoreState::Fetching(PendingSnapshotOperation::store(
                             peer_handles.lv1,
                             internal_scene_id,
                             reply,
@@ -625,12 +658,10 @@ async fn run_scenes_actor(task: ScenesTask) {
                 if dispatch_scenes_command(
                     command,
                     &mut recall_state,
-                    &mut recall_coordinator,
                     &peers,
                     &event_bus,
                     active_generation,
                     &runtime_generation,
-                    &lockout,
                     &mut cached_scene_list,
                     &mut scene_library_status,
                 )
@@ -640,19 +671,8 @@ async fn run_scenes_actor(task: ScenesTask) {
                     break;
                 }
             }
-            completion = async {
-                pending_recall
-                    .as_mut()
-                    .expect("enabled recall branch has an operation")
-                    .future
-                    .as_mut()
-                    .await
-            }, if pending_recall.is_some() && events.is_empty() && events.sender_strong_count() > 0 => {
-                let operation = pending_recall
-                    .take()
-                    .expect("completed recall operation exists");
+            completion = PendingRecallOperation::complete(&mut pending_recall), if pending_recall.is_some() && events.is_empty() && events.sender_strong_count() > 0 => {
                 finish_pending_recall(
-                    operation,
                     completion,
                     &mut pending_recall,
                     &mut recall_coordinator,
@@ -669,13 +689,11 @@ async fn run_scenes_actor(task: ScenesTask) {
                 ).await;
             }
             completion = async {
-                pending_lag_recovery
-                    .as_mut()
-                    .expect("enabled lag-recovery branch has an operation")
+                pending_lag_recovery.refreshing()
                     .future
                     .as_mut()
                     .await
-            }, if pending_lag_recovery.is_some() && events.is_empty() && events.sender_strong_count() > 0 => {
+            }, if !pending_lag_recovery.is_idle() && events.is_empty() && events.sender_strong_count() > 0 => {
                 let operation = pending_lag_recovery
                     .take()
                     .expect("completed lag-recovery operation exists");
@@ -696,13 +714,11 @@ async fn run_scenes_actor(task: ScenesTask) {
                 }
             }
             completion = async {
-                pending_snapshot
-                    .as_mut()
-                    .expect("enabled pending snapshot branch has an operation")
+                pending_snapshot.fetching()
                     .future
                     .as_mut()
                     .await
-            }, if pending_snapshot.is_some() && events.is_empty() && events.sender_strong_count() > 0 => {
+            }, if !pending_snapshot.is_idle() && events.is_empty() && events.sender_strong_count() > 0 => {
                 let operation = pending_snapshot
                     .take()
                     .expect("completed pending snapshot operation exists");
@@ -716,7 +732,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                     &event_bus,
                 ).await;
             }
-            lockout_changed = lockout.changed(), if lockout_open => match lockout_changed {
+            lockout_changed = lockout.changed(), if lockout_open.is_open() => match lockout_changed {
                 Ok(true) => {
                     cancel_pending_recall(
                         pending_recall.take(),
@@ -733,7 +749,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                         "lockout state is unavailable",
                     );
                     recall_coordinator.cancel("lockout state is unavailable", true);
-                    lockout_open = false;
+                    lockout_open.close();
                 }
             },
             _ = recall_timer, if recall_deadline.is_some() => {
@@ -789,7 +805,7 @@ async fn run_scenes_actor(task: ScenesTask) {
         }
     }
 
-    if let Some(operation) = pending_snapshot {
+    if let Some(operation) = pending_snapshot.take() {
         operation.cancel("Store scene blocked: Scenes actor stopped");
     }
     cancel_pending_recall(
@@ -799,10 +815,6 @@ async fn run_scenes_actor(task: ScenesTask) {
     );
     recall_coordinator.cancel("Scenes actor stopped", true);
     recall_coordinator.clear_late_observations();
-}
-
-fn accepts_scene_observation_generation(event_generation: u64, active_generation: u64) -> bool {
-    event_generation == active_generation
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,9 +904,7 @@ async fn finish_pending_snapshot(
                 && *scene_library_status == SceneLibraryStatus::Ready
                 && snapshot.connection == ConnectionStatus::Connected =>
         {
-            let changed = state
-                .store_scene_config(operation.internal_scene_id, &snapshot.channels)
-                .map_err(|error| error.to_string());
+            let changed = state.store_scene_config(operation.internal_scene_id, &snapshot.channels);
             changed.map(|changed| {
                 if changed {
                     publish_scene_state_changed(event_bus, operation.generation, state, true);
@@ -923,13 +933,10 @@ enum ScenesCommandDispatch {
     Shutdown,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn commit_session_replacement(
     replacement: &crate::session::SessionReplacement,
     recall_coordinator: &mut RecallCoordinator,
     cues: &mut crate::cue_lists::operations::CueLists,
-    cue_commands: &mut mpsc::Receiver<crate::cue_lists::CueListsCommand>,
-    retained_cue_commands: &mut VecDeque<crate::cue_lists::CueListsCommand>,
     recall_state: &mut ScenesState,
     event_bus: &AppEventBus,
     active_generation: u64,
@@ -937,8 +944,6 @@ fn commit_session_replacement(
     replacement.commit(|document| {
         recall_coordinator.cancel("session was replaced", true);
         cues.cancel_recall();
-        cancel_queued_cue_recalls(cue_commands, retained_cue_commands, "session was replaced");
-        cancel_queued_cue_edits(retained_cue_commands);
         recall_state.replace_snapshot_for_session(document.scenes);
         cues.replace_document(
             document.cue_lists,
@@ -959,59 +964,19 @@ fn commit_session_replacement(
     })
 }
 
-/// @cc [owner:mixxorz,label:persistence] replacement-cancels-inline-cue-edits
-/// Session replacement MUST reject queued inline edits and inserts before replacing documents,
-/// even when the replacement reuses the same list, entry, and scene UUIDs.
-fn cancel_queued_cue_edits(retained: &mut VecDeque<crate::cue_lists::CueListsCommand>) {
-    retained.retain_mut(|command| match command {
-        crate::cue_lists::CueListsCommand::EditCueEntry { reply, .. }
-        | crate::cue_lists::CueListsCommand::InsertCueEntry { reply, .. } => {
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(Err("Cue edit canceled: session was replaced".to_string()));
-            }
-            false
-        }
-        _ => true,
-    });
-}
-
-fn cancel_queued_cue_recalls(
-    commands: &mut mpsc::Receiver<crate::cue_lists::CueListsCommand>,
-    retained: &mut VecDeque<crate::cue_lists::CueListsCommand>,
-    reason: &str,
-) {
-    while let Ok(command) = commands.try_recv() {
-        retained.push_back(command);
-    }
-    let mut preserved = VecDeque::new();
-    while let Some(command) = retained.pop_front() {
-        match command {
-            crate::cue_lists::CueListsCommand::RecallCuedCue { reply } => {
-                let _ = reply.send(Err(AppCommandError::RecallCanceled(reason.to_string())));
-            }
-            command => preserved.push_back(command),
-        }
-    }
-    *retained = preserved;
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_scenes_command(
     command: ScenesCommand,
     recall_state: &mut ScenesState,
-    _recall_coordinator: &mut RecallCoordinator,
     peers: &ScenesPeers,
     event_bus: &AppEventBus,
     generation: u64,
     runtime_generation: &RuntimeGeneration,
-    _lockout: &ShowLockoutReader,
     cached_scene_list: &mut Option<Vec<crate::lv1::SceneListEntry>>,
     scene_library_status: &mut SceneLibraryStatus,
 ) -> ScenesCommandDispatch {
     match command {
-        ScenesCommand::GetSessionDocument { .. }
-        | ScenesCommand::ReplaceSessionDocument { .. }
-        | ScenesCommand::GuardedReplaceSessionDocument { .. } => {
+        ScenesCommand::GetSessionDocument { .. } | ScenesCommand::ReplaceSessionDocument { .. } => {
             unreachable!("handled by the document owner")
         }
         ScenesCommand::GetSceneConfig {
@@ -1053,7 +1018,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.set_scene_duration_ms(internal_scene_id, duration_ms),
                 event_bus,
                 generation,
@@ -1069,7 +1033,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.set_scene_scope_faders_enabled(internal_scene_id, enabled),
                 event_bus,
                 generation,
@@ -1085,7 +1048,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.set_scene_scope_pan_enabled(internal_scene_id, enabled),
                 event_bus,
                 generation,
@@ -1107,7 +1069,6 @@ async fn dispatch_scenes_command(
                     }
                     mutate_scene_state(
                         recall_state,
-                        true,
                         |state| {
                             state.link_scene_config_by_index(
                                 source_internal_scene_id,
@@ -1131,7 +1092,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.delete_scene_config(internal_scene_id),
                 event_bus,
                 generation,
@@ -1149,7 +1109,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.set_channel_scoped(internal_scene_id, group, channel, scoped),
                 event_bus,
                 generation,
@@ -1165,7 +1124,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.set_all_channels_scoped(internal_scene_id, scoped),
                 event_bus,
                 generation,
@@ -1212,7 +1170,6 @@ async fn dispatch_scenes_command(
         } => {
             let result = mutate_scene_state(
                 recall_state,
-                true,
                 |state| state.paste_scene_settings(destination_internal_scene_id),
                 event_bus,
                 generation,
@@ -1236,15 +1193,61 @@ enum PendingRecallContext {
     Admission(PendingRecallAdmission),
     DispatchSnapshot(PendingRecallDispatch),
     DispatchCommand(PreparedRecallDispatch),
-    ObservationSnapshot(PreparedSceneObservation),
-    ObservationHandoff,
+    Observation,
 }
 
-enum PendingRecallCompletion {
-    Snapshot(Result<Lv1StateSnapshot, AppCommandError>),
-    Dispatch(Result<RecallSceneDispatch, AppCommandError>),
-    ObservationSnapshot(Result<Lv1StateSnapshot, AppCommandError>),
-    ObservationHandoff(ObservationHandoffCompletion),
+enum CompletedRecallOperation {
+    Admission {
+        generation: u64,
+        admission: PendingRecallAdmission,
+        result: Result<Lv1StateSnapshot, AppCommandError>,
+    },
+    DispatchSnapshot {
+        generation: u64,
+        dispatch: PendingRecallDispatch,
+        result: Result<Lv1StateSnapshot, AppCommandError>,
+    },
+    DispatchCommand {
+        generation: u64,
+        prepared: PreparedRecallDispatch,
+        result: Result<RecallSceneDispatch, AppCommandError>,
+    },
+    ObservationSnapshot {
+        generation: u64,
+        prepared: PreparedSceneObservation,
+        result: Result<Lv1StateSnapshot, AppCommandError>,
+    },
+    ObservationHandoff {
+        generation: u64,
+        completion: ObservationHandoffCompletion,
+    },
+}
+
+impl CompletedRecallOperation {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Admission { generation, .. }
+            | Self::DispatchSnapshot { generation, .. }
+            | Self::DispatchCommand { generation, .. }
+            | Self::ObservationSnapshot { generation, .. }
+            | Self::ObservationHandoff { generation, .. } => *generation,
+        }
+    }
+
+    fn into_context(self) -> PendingRecallContext {
+        match self {
+            Self::Admission { admission, .. } => PendingRecallContext::Admission(admission),
+            Self::DispatchSnapshot { dispatch, .. } => {
+                PendingRecallContext::DispatchSnapshot(dispatch)
+            }
+            Self::DispatchCommand { prepared, .. } => {
+                PendingRecallContext::DispatchCommand(prepared)
+            }
+            Self::ObservationSnapshot { .. } | Self::ObservationHandoff { .. } => {
+                PendingRecallContext::Observation
+            }
+        }
+    }
 }
 
 /**
@@ -1255,38 +1258,164 @@ enum PendingRecallCompletion {
  * consume its coordinator token where present and drop all external waits before stale completion
  * can dispatch LV1, publish or admit Fade work, or report current success.
  */
-struct PendingRecallOperation {
-    generation: u64,
-    context: PendingRecallContext,
-    future: Pin<Box<dyn Future<Output = PendingRecallCompletion> + Send>>,
+enum PendingRecallOperation {
+    Admission {
+        generation: u64,
+        admission: PendingRecallAdmission,
+        future: SnapshotFuture,
+    },
+    DispatchSnapshot {
+        generation: u64,
+        dispatch: PendingRecallDispatch,
+        future: SnapshotFuture,
+    },
+    DispatchCommand {
+        generation: u64,
+        prepared: PreparedRecallDispatch,
+        future: Pin<Box<dyn Future<Output = Result<RecallSceneDispatch, AppCommandError>> + Send>>,
+    },
+    ObservationSnapshot {
+        generation: u64,
+        prepared: PreparedSceneObservation,
+        future: SnapshotFuture,
+    },
+    ObservationHandoff {
+        generation: u64,
+        future: Pin<Box<dyn Future<Output = ObservationHandoffCompletion> + Send>>,
+    },
 }
+
+type SnapshotFuture =
+    Pin<Box<dyn Future<Output = Result<Lv1StateSnapshot, AppCommandError>> + Send>>;
 
 impl PendingRecallOperation {
     fn snapshot_for_admission(lv1: Lv1Connection, admission: PendingRecallAdmission) -> Self {
-        Self::explicit_snapshot(lv1, PendingRecallContext::Admission(admission))
+        Self::Admission {
+            generation: lv1.generation(),
+            admission,
+            future: Self::explicit_snapshot(lv1),
+        }
+    }
+
+    fn explicit_snapshot(lv1: Lv1Connection) -> SnapshotFuture {
+        Box::pin(async move {
+            lv1.request(|reply| Lv1Command::GetState { reply })
+                .await
+                .map_err(|error| match error {
+                    AppCommandError::Lv1Unavailable => AppCommandError::CommandFailed(
+                        "Recall blocked: LV1 state is unavailable".to_string(),
+                    ),
+                    other => other,
+                })
+        })
     }
 
     fn snapshot_for_dispatch(lv1: Lv1Connection, dispatch: PendingRecallDispatch) -> Self {
-        Self::explicit_snapshot(lv1, PendingRecallContext::DispatchSnapshot(dispatch))
+        Self::DispatchSnapshot {
+            generation: lv1.generation(),
+            dispatch,
+            future: Self::explicit_snapshot(lv1),
+        }
     }
 
-    fn explicit_snapshot(lv1: Lv1Connection, context: PendingRecallContext) -> Self {
-        let generation = lv1.generation();
-        Self {
-            generation,
-            context,
-            future: Box::pin(async move {
-                let result = lv1
-                    .request(|reply| Lv1Command::GetState { reply })
-                    .await
-                    .map_err(|error| match error {
-                        AppCommandError::Lv1Unavailable => AppCommandError::CommandFailed(
-                            "Recall blocked: LV1 state is unavailable".to_string(),
-                        ),
-                        other => other,
-                    });
-                PendingRecallCompletion::Snapshot(result)
-            }),
+    /// A completed wait consumes its phase token and returns the matching typed transition.
+    /// Poll cancellation before completion leaves the pending operation and its token untouched.
+    async fn complete(pending: &mut Option<Self>) -> CompletedRecallOperation {
+        match pending
+            .as_mut()
+            .expect("enabled recall branch has an operation")
+        {
+            Self::Admission { future, .. } => {
+                let result = future.as_mut().await;
+                let Self::Admission {
+                    generation,
+                    admission,
+                    ..
+                } = pending.take().expect("completed recall exists")
+                else {
+                    unreachable!("recall phase cannot change while polled")
+                };
+                CompletedRecallOperation::Admission {
+                    generation,
+                    admission,
+                    result,
+                }
+            }
+            Self::DispatchSnapshot { future, .. } => {
+                let result = future.as_mut().await;
+                let Self::DispatchSnapshot {
+                    generation,
+                    dispatch,
+                    ..
+                } = pending.take().expect("completed recall exists")
+                else {
+                    unreachable!("recall phase cannot change while polled")
+                };
+                CompletedRecallOperation::DispatchSnapshot {
+                    generation,
+                    dispatch,
+                    result,
+                }
+            }
+            Self::DispatchCommand { future, .. } => {
+                let result = future.as_mut().await;
+                let Self::DispatchCommand {
+                    generation,
+                    prepared,
+                    ..
+                } = pending.take().expect("completed recall exists")
+                else {
+                    unreachable!("recall phase cannot change while polled")
+                };
+                CompletedRecallOperation::DispatchCommand {
+                    generation,
+                    prepared,
+                    result,
+                }
+            }
+            Self::ObservationSnapshot { future, .. } => {
+                let result = future.as_mut().await;
+                let Self::ObservationSnapshot {
+                    generation,
+                    prepared,
+                    ..
+                } = pending.take().expect("completed recall exists")
+                else {
+                    unreachable!("recall phase cannot change while polled")
+                };
+                CompletedRecallOperation::ObservationSnapshot {
+                    generation,
+                    prepared,
+                    result,
+                }
+            }
+            Self::ObservationHandoff { future, .. } => {
+                let completion = future.as_mut().await;
+                let Self::ObservationHandoff { generation, .. } =
+                    pending.take().expect("completed recall exists")
+                else {
+                    unreachable!("recall phase cannot change while polled")
+                };
+                CompletedRecallOperation::ObservationHandoff {
+                    generation,
+                    completion,
+                }
+            }
+        }
+    }
+
+    fn into_context(self) -> PendingRecallContext {
+        match self {
+            Self::Admission { admission, .. } => PendingRecallContext::Admission(admission),
+            Self::DispatchSnapshot { dispatch, .. } => {
+                PendingRecallContext::DispatchSnapshot(dispatch)
+            }
+            Self::DispatchCommand { prepared, .. } => {
+                PendingRecallContext::DispatchCommand(prepared)
+            }
+            Self::ObservationSnapshot { .. } | Self::ObservationHandoff { .. } => {
+                PendingRecallContext::Observation
+            }
         }
     }
 
@@ -1297,34 +1426,32 @@ impl PendingRecallOperation {
     ) -> Self {
         let generation = lv1.generation();
         let scene_index = prepared.scene_index();
-        Self {
+        Self::DispatchCommand {
             generation,
-            context: PendingRecallContext::DispatchCommand(prepared),
+            prepared,
             future: Box::pin(async move {
-                let result = lv1
-                    .request_checked(
-                        |reply| Lv1Command::RecallScene {
-                            scene_index,
-                            reply: Some(reply),
-                        },
-                        || {
-                            if lockout.current() {
-                                Err(AppCommandError::RecallCanceled(
-                                    "lockout was enabled".to_string(),
-                                ))
-                            } else {
-                                Ok(())
-                            }
-                        },
-                    )
-                    .await
-                    .and_then(|result| {
-                        result.map_err(|error| match error {
-                            Lv1ActorError::NotConnected => AppCommandError::Lv1Unavailable,
-                            other => AppCommandError::CommandFailed(other.to_string()),
-                        })
-                    });
-                PendingRecallCompletion::Dispatch(result)
+                lv1.request_checked(
+                    |reply| Lv1Command::RecallScene {
+                        scene_index,
+                        reply: Some(reply),
+                    },
+                    || {
+                        if lockout.current() {
+                            Err(AppCommandError::RecallCanceled(
+                                "lockout was enabled".to_string(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+                .and_then(|result| {
+                    result.map_err(|error| match error {
+                        Lv1ActorError::NotConnected => AppCommandError::Lv1Unavailable,
+                        other => AppCommandError::CommandFailed(other.to_string()),
+                    })
+                })
             }),
         }
     }
@@ -1333,14 +1460,12 @@ impl PendingRecallOperation {
         let generation = prepared.generation();
         let scene = prepared.scene();
         let safety_deadline = prepared.safety_deadline();
-        Self {
+        Self::ObservationSnapshot {
             generation,
-            context: PendingRecallContext::ObservationSnapshot(prepared),
-            future: Box::pin(async move {
-                PendingRecallCompletion::ObservationSnapshot(
-                    fresh_lv1_snapshot(&lv1, &scene, safety_deadline).await,
-                )
-            }),
+            prepared,
+            future: Box::pin(
+                async move { fresh_lv1_snapshot(&lv1, &scene, safety_deadline).await },
+            ),
         }
     }
 
@@ -1354,9 +1479,8 @@ impl PendingRecallOperation {
         prepared: PreparedObservationHandoff,
     ) -> Self {
         let generation = prepared.generation;
-        Self {
+        Self::ObservationHandoff {
             generation,
-            context: PendingRecallContext::ObservationHandoff,
             future: Box::pin(async move {
                 #[cfg(test)]
                 if let Some(BeforeFadeHandoff { reached, resume }) = before_fade_handoff {
@@ -1430,12 +1554,12 @@ impl PendingRecallOperation {
                         .await
                     }
                 };
-                PendingRecallCompletion::ObservationHandoff(ObservationHandoffCompletion {
+                ObservationHandoffCompletion {
                     result,
                     queued_readiness,
                     generation,
                     scene_label,
-                })
+                }
             }),
         }
     }
@@ -1463,7 +1587,7 @@ fn cancel_pending_recall(
     reason: &str,
 ) {
     if let Some(operation) = operation {
-        cancel_pending_recall_context(operation.context, coordinator, reason);
+        cancel_pending_recall_context(operation.into_context(), coordinator, reason);
     }
 }
 
@@ -1482,7 +1606,7 @@ fn cancel_pending_recall_context(
         PendingRecallContext::DispatchCommand(prepared) => {
             coordinator.cancel_prepared_dispatch(prepared, reason, true);
         }
-        PendingRecallContext::ObservationSnapshot(_) | PendingRecallContext::ObservationHandoff => {
+        PendingRecallContext::Observation => {
             coordinator.cancel(reason, true);
         }
     }
@@ -1490,8 +1614,7 @@ fn cancel_pending_recall_context(
 
 #[allow(clippy::too_many_arguments)]
 async fn finish_pending_recall(
-    operation: PendingRecallOperation,
-    completion: PendingRecallCompletion,
+    operation: CompletedRecallOperation,
     pending: &mut Option<PendingRecallOperation>,
     coordinator: &mut RecallCoordinator,
     peers: &ScenesPeers,
@@ -1504,14 +1627,14 @@ async fn finish_pending_recall(
     event_bus: &AppEventBus,
     #[cfg(test)] before_fade_handoff: &mut Option<BeforeFadeHandoff>,
 ) {
-    let generation_changed = operation.generation != active_generation
-        || runtime_generation.current().await != operation.generation;
+    let generation_changed = operation.generation() != active_generation
+        || runtime_generation.current().await != operation.generation();
     if generation_changed
         || *scene_library_status != SceneLibraryStatus::Ready
         || peers.handles(active_generation).is_none()
     {
-        cancel_pending_recall(
-            Some(operation),
+        cancel_pending_recall_context(
+            operation.into_context(),
             coordinator,
             "LV1 connection generation changed",
         );
@@ -1521,33 +1644,40 @@ async fn finish_pending_recall(
         return;
     }
 
-    match (operation.context, completion) {
-        (
-            PendingRecallContext::Admission(admission),
-            PendingRecallCompletion::Snapshot(Ok(snapshot)),
-        ) => {
-            if coordinator.finish_admission(admission, lockout, &recall_state.snapshot(), &snapshot)
-            {
+    match operation {
+        CompletedRecallOperation::Admission {
+            admission,
+            result: Ok(snapshot),
+            ..
+        } => {
+            if coordinator.finish_admission(
+                admission,
+                lockout,
+                recall_state.scene_configs(),
+                &snapshot,
+            ) {
                 *pending = start_next_recall_dispatch(coordinator, peers, active_generation);
             }
         }
-        (
-            PendingRecallContext::Admission(admission),
-            PendingRecallCompletion::Snapshot(Err(error)),
-        ) => {
+        CompletedRecallOperation::Admission {
+            admission,
+            result: Err(error),
+            ..
+        } => {
             if coordinator.fail_admission(admission, error) {
                 *pending = start_next_recall_dispatch(coordinator, peers, active_generation);
             }
         }
-        (
-            PendingRecallContext::DispatchSnapshot(dispatch),
-            PendingRecallCompletion::Snapshot(Ok(snapshot)),
-        ) => {
+        CompletedRecallOperation::DispatchSnapshot {
+            dispatch,
+            result: Ok(snapshot),
+            ..
+        } => {
             match coordinator.prepare_dispatch(
                 dispatch,
                 active_generation,
                 lockout,
-                &recall_state.snapshot(),
+                recall_state.scene_configs(),
                 &snapshot,
             ) {
                 Ok(prepared) => {
@@ -1565,10 +1695,11 @@ async fn finish_pending_recall(
                 }
             }
         }
-        (
-            PendingRecallContext::DispatchSnapshot(dispatch),
-            PendingRecallCompletion::Snapshot(Err(error)),
-        ) => {
+        CompletedRecallOperation::DispatchSnapshot {
+            dispatch,
+            result: Err(error),
+            ..
+        } => {
             let (reason, clear_late) = if error == AppCommandError::StaleGeneration {
                 ("LV1 connection generation changed", true)
             } else {
@@ -1579,16 +1710,14 @@ async fn finish_pending_recall(
                 coordinator.clear_late_observations();
             }
         }
-        (
-            PendingRecallContext::DispatchCommand(prepared),
-            PendingRecallCompletion::Dispatch(result),
-        ) => {
+        CompletedRecallOperation::DispatchCommand {
+            prepared, result, ..
+        } => {
             coordinator.finish_dispatch(prepared, result);
         }
-        (
-            PendingRecallContext::ObservationSnapshot(prepared),
-            PendingRecallCompletion::ObservationSnapshot(result),
-        ) => {
+        CompletedRecallOperation::ObservationSnapshot {
+            prepared, result, ..
+        } => {
             let handles = peers
                 .handles(active_generation)
                 .expect("current recall peers were checked");
@@ -1612,20 +1741,10 @@ async fn finish_pending_recall(
                 prepared,
             ));
         }
-        (
-            PendingRecallContext::ObservationHandoff,
-            PendingRecallCompletion::ObservationHandoff(completion),
-        ) => {
+        CompletedRecallOperation::ObservationHandoff { completion, .. } => {
             if !lockout.current() {
                 coordinator.finish_observation_handoff(completion, event_bus);
             }
-        }
-        (context, _) => {
-            cancel_pending_recall_context(
-                context,
-                coordinator,
-                "LV1 recall operation became inconsistent",
-            );
         }
     }
 }
@@ -1678,13 +1797,16 @@ fn apply_scene_list(
 ) {
     let before = recall_state.scene_configs().to_vec();
     let changed = recall_state.observe_and_align_scene_list(
-        true,
         generation,
         scene_list.clone(),
         tokio::time::Instant::now(),
     );
     if changed {
-        log_scene_alignment(&before, recall_state, &scene_list);
+        tracing::debug!(
+            event = "session_scene_alignment",
+            "{}",
+            scene_alignment_diagnostic(&before, recall_state.scene_configs(), &scene_list)
+        );
     }
     publish_scene_state_changed(event_bus, generation, recall_state, changed);
 }
@@ -1710,21 +1832,8 @@ fn publish_scene_state_changed(
     );
 }
 
-fn log_scene_alignment(
-    before: &[crate::scenes::SceneConfig],
-    state: &ScenesState,
-    scene_list: &[crate::lv1::SceneListEntry],
-) {
-    tracing::debug!(
-        event = "session_scene_alignment",
-        "{}",
-        scene_alignment_diagnostic(before, state.scene_configs(), scene_list)
-    );
-}
-
 fn mutate_scene_state<F>(
     state: &mut ScenesState,
-    persisted_scene_edit: bool,
     op: F,
     event_bus: &AppEventBus,
     generation: u64,
@@ -1734,7 +1843,7 @@ where
 {
     let changed = op(state)?;
     if changed {
-        publish_scene_state_changed(event_bus, generation, state, persisted_scene_edit);
+        publish_scene_state_changed(event_bus, generation, state, true);
     }
     Ok(ScenesCommandResult { changed })
 }
@@ -3173,8 +3282,19 @@ mod tests {
 
     #[tokio::test]
     async fn recall_queue_first_recall_dispatches_and_second_reply_stays_pending() {
+        let mut requested = queue_scene(1, "Intro");
+        requested.duration_ms = 2_500;
+        requested.channel_configs.push(ChannelConfig {
+            group: 0,
+            channel: 3,
+            fader_db: Some(-6.0),
+            pan: None,
+            balance: None,
+            width: None,
+            pan_mode: None,
+        });
         let mut fixture = RecallCoordinatorFixture::connected_with_scenes(vec![
-            queue_scene(1, "Intro"),
+            requested.clone(),
             queue_scene(2, "Verse"),
         ])
         .await;
@@ -3186,7 +3306,9 @@ mod tests {
         first_dispatch.reply(Ok(RecallSceneDispatch {
             scene_observation_sequence: 10,
         }));
-        assert_eq!(first.await.unwrap().unwrap().lv1_scene_index, 1);
+        let result = first.await.unwrap().unwrap();
+        assert_eq!(result.lv1_scene_index, 1);
+        assert_eq!(result.scene, requested);
 
         yield_to_actor().await;
         assert!(second.try_recv().is_err());
@@ -5407,100 +5529,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_replacement_cancels_a_pending_store_snapshot() {
-        let event_bus = AppEventBus::default();
-        let runtime_generation = RuntimeGeneration::new();
-        runtime_generation.set(1).await;
-        let (lv1_tx, mut lv1_rx) = tokio::sync::mpsc::channel(8);
-        let (fade, _fade_commands) = tokio::sync::mpsc::channel(1);
-        let (handle, task, peers) = build_scenes_actor(
-            1,
-            runtime_generation,
-            event_bus.clone(),
-            event_bus.subscribe(),
-            test_lockout_reader(),
-        );
-        peers.set_peers_for_generation(1, crate::lv1::test_actor_handle(lv1_tx), fade);
-        task.spawn();
-        install_scene_document(&handle, intro_scene_document()).await;
-        mark_runtime_peers_ready_with_list(&handle, 1, vec![scene_entry(1, "Intro")]).await;
-
-        let (document_reply, document_result) = oneshot::channel();
-        handle
-            .send(ScenesCommand::GetSessionDocument {
-                reply: document_reply,
-            })
-            .await
-            .unwrap();
-        let mut replacement = document_result.await.unwrap();
-        replacement.scenes.scene_configs[0].duration_ms = 9_000;
-
-        let (store_reply, store_result) = oneshot::channel();
-        handle
-            .send(ScenesCommand::StoreSceneConfigFromCurrentLv1 {
-                internal_scene_id: intro_internal_scene_id(),
-                reply: Some(store_reply),
-            })
-            .await
-            .unwrap();
-        let Some(Lv1Command::GetState {
-            reply: held_snapshot,
-        }) = lv1_rx.recv().await
-        else {
-            panic!("expected held LV1 snapshot request");
-        };
-
-        let (replace_reply, replace_result) = oneshot::channel();
-        handle
-            .send(ScenesCommand::ReplaceSessionDocument {
-                replacement: crate::session::SessionReplacement::new(replacement.clone()),
-                expected_generation: 1,
-                reply: replace_reply,
-            })
-            .await
-            .unwrap();
-        assert_eq!(replace_result.await.unwrap().unwrap(), replacement);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), store_result)
-                .await
-                .expect("session replacement should cancel the held store")
-                .unwrap(),
-            Err("Store scene canceled: session was replaced".to_string())
-        );
-        assert!(
-            held_snapshot
-                .send(Lv1StateSnapshot {
-                    connection: ConnectionStatus::Connected,
-                    scene: None,
-                    scene_list: vec![scene_entry(1, "Intro")].into(),
-                    channels: vec![crate::lv1::ChannelInfo {
-                        group: 0,
-                        channel: 1,
-                        name: "Changed after replacement".to_string(),
-                        gain_db: -20.0,
-                        muted: false,
-                        pan: None,
-                        balance: None,
-                        width: None,
-                        pan_mode: None,
-                    }],
-                    ping_sequence: 10,
-                })
-                .is_err()
-        );
-
-        let (document_reply, document_result) = oneshot::channel();
-        handle
-            .send(ScenesCommand::GetSessionDocument {
-                reply: document_reply,
-            })
-            .await
-            .unwrap();
-        assert_eq!(document_result.await.unwrap(), replacement);
-        handle.send(ScenesCommand::Shutdown).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn store_scene_config_from_current_lv1_preserves_empty_scope() {
         let event_bus = AppEventBus::default();
         let runtime_generation = RuntimeGeneration::new();
@@ -7249,15 +7277,6 @@ mod tests {
                     crate::lv1::Lv1Command::SetGain { reply, .. } => {
                         let _ = reply.unwrap().send(Ok(()));
                     }
-                    crate::lv1::Lv1Command::SetPan { reply, .. } => {
-                        let _ = reply.unwrap().send(Ok(()));
-                    }
-                    crate::lv1::Lv1Command::SetBalance { reply, .. } => {
-                        let _ = reply.unwrap().send(Ok(()));
-                    }
-                    crate::lv1::Lv1Command::SetWidth { reply, .. } => {
-                        let _ = reply.unwrap().send(Ok(()));
-                    }
                     crate::lv1::Lv1Command::SetMute { reply, .. } => {
                         let _ = reply.unwrap().send(Ok(()));
                     }
@@ -7313,15 +7332,6 @@ mod tests {
                     }
                     crate::lv1::Lv1Command::WriteBatch(_) => {}
                     crate::lv1::Lv1Command::SetGain { reply, .. } => {
-                        let _ = reply.unwrap().send(Ok(()));
-                    }
-                    crate::lv1::Lv1Command::SetPan { reply, .. } => {
-                        let _ = reply.unwrap().send(Ok(()));
-                    }
-                    crate::lv1::Lv1Command::SetBalance { reply, .. } => {
-                        let _ = reply.unwrap().send(Ok(()));
-                    }
-                    crate::lv1::Lv1Command::SetWidth { reply, .. } => {
                         let _ = reply.unwrap().send(Ok(()));
                     }
                     crate::lv1::Lv1Command::SetMute { reply, .. } => {

@@ -90,7 +90,7 @@ fn drag_badge(kind: &'static str, name: SharedString) -> impl IntoElement {
         .child(name)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NameEditor {
     Create,
     Rename(Uuid),
@@ -110,15 +110,158 @@ enum CueEditorMode {
     Insert,
 }
 
+enum CueEditPhase {
+    Editing { error: Option<String> },
+    Submitting(u64),
+}
+
+impl CueEditPhase {
+    fn pending(&self) -> Option<u64> {
+        match self {
+            Self::Submitting(id) => Some(*id),
+            Self::Editing { .. } => None,
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Editing { error } => error.as_deref(),
+            Self::Submitting(_) => None,
+        }
+    }
+
+    fn clear_error(&mut self) {
+        if let Self::Editing { error } = self {
+            *error = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ManagerEditor {
+    #[default]
+    Idle,
+    Naming(NameEditor),
+    Deleting(Uuid),
+}
+
+#[derive(Clone, Copy, Default)]
+enum CueManager {
+    #[default]
+    Closed,
+    Open(ManagerEditor),
+    Submitting {
+        command_id: u64,
+        command: ManageCommand,
+        editor: ManagerEditor,
+    },
+}
+
+impl CueManager {
+    fn is_open(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    fn editor(self) -> ManagerEditor {
+        match self {
+            Self::Closed => ManagerEditor::Idle,
+            Self::Open(editor) | Self::Submitting { editor, .. } => editor,
+        }
+    }
+
+    fn name_editor(self) -> Option<NameEditor> {
+        match self.editor() {
+            ManagerEditor::Naming(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    fn pending_delete(self) -> Option<Uuid> {
+        match self.editor() {
+            ManagerEditor::Deleting(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn pending_command(self) -> Option<(u64, ManageCommand)> {
+        match self {
+            Self::Submitting {
+                command_id,
+                command,
+                ..
+            } => Some((command_id, command)),
+            _ => None,
+        }
+    }
+
+    fn set_editor(&mut self, next: ManagerEditor) {
+        match self {
+            Self::Submitting { editor, .. } => *editor = next,
+            _ => *self = Self::Open(next),
+        }
+    }
+
+    fn clear_editor(&mut self) {
+        self.set_editor(ManagerEditor::Idle);
+    }
+
+    fn submit(&mut self, command_id: u64, command: ManageCommand) {
+        *self = Self::Submitting {
+            command_id,
+            command,
+            editor: self.editor(),
+        };
+    }
+
+    fn complete(&mut self, command_id: u64) -> Option<ManageCommand> {
+        match *self {
+            Self::Submitting {
+                command_id: expected,
+                command,
+                editor,
+            } if expected == command_id => {
+                *self = Self::Open(editor);
+                Some(command)
+            }
+            _ => None,
+        }
+    }
+}
+
+enum CueEditorTarget {
+    Existing(Uuid),
+    Insertion(CueMarker),
+}
+
+impl CueEditorTarget {
+    fn mode(&self) -> CueEditorMode {
+        match self {
+            Self::Existing(id) => CueEditorMode::Edit(*id),
+            Self::Insertion(_) => CueEditorMode::Insert,
+        }
+    }
+
+    fn marker(&self) -> Option<&CueMarker> {
+        match self {
+            Self::Existing(_) => None,
+            Self::Insertion(marker) => Some(marker),
+        }
+    }
+
+    fn marker_mut(&mut self) -> Option<&mut CueMarker> {
+        match self {
+            Self::Existing(_) => None,
+            Self::Insertion(marker) => Some(marker),
+        }
+    }
+}
+
 struct CueEditor {
     list_id: Uuid,
-    session_revision: u64,
-    mode: CueEditorMode,
-    marker: Option<CueMarker>,
+    target: CueEditorTarget,
     highlighted: usize,
-    pending: Option<u64>,
+    phase: CueEditPhase,
     drag_commands: HashSet<u64>,
-    error: Option<String>,
 }
 
 pub struct CueListsView {
@@ -130,10 +273,7 @@ pub struct CueListsView {
     library_scroll: ScrollHandle,
     entries_scroll: ScrollHandle,
     manager_scroll: ScrollHandle,
-    manage_open: bool,
-    name_editor: Option<NameEditor>,
-    pending_delete: Option<Uuid>,
-    pending_manage_command: Option<(u64, ManageCommand)>,
+    manager: CueManager,
     manage_focus: FocusHandle,
     nested_focus: FocusHandle,
     manage_return_focus: Option<FocusHandle>,
@@ -169,7 +309,7 @@ impl CueListsView {
                 InputEvent::Change => {
                     if let Some(editor) = &mut this.cue_editor {
                         editor.highlighted = 0;
-                        editor.error = None;
+                        editor.phase.clear_error();
                     }
                     cx.notify();
                 }
@@ -184,10 +324,7 @@ impl CueListsView {
             library_scroll: ScrollHandle::default(),
             entries_scroll: ScrollHandle::default(),
             manager_scroll: ScrollHandle::default(),
-            manage_open: false,
-            name_editor: None,
-            pending_delete: None,
-            pending_manage_command: None,
+            manager: CueManager::Closed,
             manage_focus: cx.focus_handle(),
             nested_focus: cx.focus_handle(),
             manage_return_focus: None,
@@ -224,7 +361,7 @@ impl CueListsView {
         };
         match key {
             "Escape" => {
-                if editor.pending.is_none() {
+                if editor.phase.pending().is_none() {
                     self.close_cue_editor(window, cx);
                 }
                 true
@@ -236,7 +373,7 @@ impl CueListsView {
             }
             "ArrowDown" => {
                 let query = self.cue_input.read(cx).value().to_string();
-                let preferred = match editor.mode {
+                let preferred = match editor.target.mode() {
                     CueEditorMode::Edit(id) => active_cue_list(&self.snapshot)
                         .and_then(|list| list.entries.iter().find(|entry| entry.id == id))
                         .map(|entry| entry.scene_internal_id),
@@ -252,17 +389,18 @@ impl CueListsView {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.manage_open
+        self.manager.is_open()
     }
 
     pub fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.manage_open {
+        if !self.manager.is_open() {
             return false;
         }
-        if self.pending_manage_command.is_some() {
+        if self.manager.pending_command().is_some() {
             return true;
         }
-        if self.pending_delete.take().is_some() || self.name_editor.take().is_some() {
+        if self.manager.editor() != ManagerEditor::Idle {
+            self.manager.clear_editor();
             self.manage_focus.focus(window, cx);
             cx.notify();
             return true;
@@ -272,7 +410,7 @@ impl CueListsView {
     }
 
     fn close_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.manage_open = false;
+        self.manager = CueManager::Closed;
         if let Some(focus) = self.manage_return_focus.take() {
             focus.focus(window, cx);
         } else {
@@ -287,18 +425,15 @@ impl CueListsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let nested_editor_was_open = self.pending_delete.is_some() || self.name_editor.is_some();
-        if self.snapshot.session_revision != snapshot.session_revision {
-            self.close_cue_editor(window, cx);
-            self.hovered_gap = None;
-        }
+        let nested_editor_was_open =
+            self.manager.pending_delete().is_some() || self.manager.name_editor().is_some();
         self.snapshot = snapshot;
         if let Some(editor) = &mut self.cue_editor {
             let list = active_cue_list(&self.snapshot);
             if list.is_none_or(|list| list.id != editor.list_id ||
-                matches!(editor.mode, CueEditorMode::Edit(id) if !list.entries.iter().any(|entry| entry.id == id))) {
+                matches!(editor.target.mode(), CueEditorMode::Edit(id) if !list.entries.iter().any(|entry| entry.id == id))) {
                 self.close_cue_editor(window, cx);
-            } else if let (Some(marker), Some(list)) = (&mut editor.marker, list) {
+            } else if let (Some(marker), Some(list)) = (editor.target.marker_mut(), list) {
                 marker.reconcile(&list.entries.iter().map(|entry| entry.id).collect::<Vec<_>>());
             }
         }
@@ -309,19 +444,20 @@ impl CueListsView {
             self.selected_entry_id = None;
         }
         if self
-            .pending_delete
+            .manager
+            .pending_delete()
             .is_some_and(|id| !self.snapshot.cue_lists.iter().any(|list| list.id == id))
         {
-            self.pending_delete = None;
+            self.manager.clear_editor();
         }
-        if matches!(self.name_editor, Some(NameEditor::Rename(id)) if !self.snapshot.cue_lists.iter().any(|list| list.id == id))
+        if matches!(self.manager.name_editor(), Some(NameEditor::Rename(id)) if !self.snapshot.cue_lists.iter().any(|list| list.id == id))
         {
-            self.name_editor = None;
+            self.manager.clear_editor();
         }
-        if self.manage_open
+        if self.manager.is_open()
             && nested_editor_was_open
-            && self.pending_delete.is_none()
-            && self.name_editor.is_none()
+            && self.manager.pending_delete().is_none()
+            && self.manager.name_editor().is_none()
         {
             self.manage_focus.focus(window, cx);
         }
@@ -330,9 +466,9 @@ impl CueListsView {
 
     fn manager_controls_inert(&self) -> bool {
         manager_controls_inert(
-            self.name_editor,
-            self.pending_delete,
-            self.pending_manage_command,
+            self.manager.name_editor(),
+            self.manager.pending_delete(),
+            self.manager.pending_command(),
         )
     }
 
@@ -345,15 +481,6 @@ impl CueListsView {
             .map_or(&[], |list| list.entries.as_slice())
     }
 
-    fn dispatch(
-        &self,
-        command: impl FnOnce(crate::application::ApplicationCommandContext) -> CommandFuture
-        + Send
-        + 'static,
-    ) -> u64 {
-        self.dispatcher.dispatch_persisted_edit(command)
-    }
-
     pub fn command_finished(
         &mut self,
         command_id: u64,
@@ -364,41 +491,38 @@ impl CueListsView {
         if let Some(editor) = &mut self.cue_editor
             && editor.drag_commands.remove(&command_id)
             && failed
-            && let Some(marker) = &mut editor.marker
+            && let Some(marker) = editor.target.marker_mut()
         {
             marker.clear_pending();
             cx.notify();
         }
         if let Some(editor) = &mut self.cue_editor
-            && editor.pending == Some(command_id)
+            && editor.phase.pending() == Some(command_id)
         {
-            editor.pending = None;
             if failed {
-                if let Some(marker) = &mut editor.marker {
+                if let Some(marker) = editor.target.marker_mut() {
                     marker.clear_pending();
                 }
-                editor.error = Some("Could not save cue edit. Please retry.".into());
+                editor.phase = CueEditPhase::Editing {
+                    error: Some("Could not save cue edit. Please retry.".into()),
+                };
             } else {
                 self.close_cue_editor(window, cx);
             }
             cx.notify();
             return;
         }
-        let Some((pending_id, command)) = self.pending_manage_command else {
+        let Some(command) = self.manager.complete(command_id) else {
             return;
         };
-        if pending_id != command_id {
-            return;
-        }
-        self.pending_manage_command = None;
         if !failed {
             match command {
-                ManageCommand::Name(editor) if self.name_editor == Some(editor) => {
-                    self.name_editor = None;
+                ManageCommand::Name(editor) if self.manager.name_editor() == Some(editor) => {
+                    self.manager.clear_editor();
                     self.manage_focus.focus(window, cx);
                 }
-                ManageCommand::Delete(id) if self.pending_delete == Some(id) => {
-                    self.pending_delete = None;
+                ManageCommand::Delete(id) if self.manager.pending_delete() == Some(id) => {
+                    self.manager.clear_editor();
                     self.manage_focus.focus(window, cx);
                 }
                 ManageCommand::Activate => {
@@ -432,26 +556,24 @@ impl CueListsView {
                 .to_string(),
             CueEditorMode::Insert => String::new(),
         };
-        let marker = matches!(mode, CueEditorMode::Insert).then(|| {
-            CueMarker::new(
+        let target = match mode {
+            CueEditorMode::Edit(id) => CueEditorTarget::Existing(id),
+            CueEditorMode::Insert => CueEditorTarget::Insertion(CueMarker::new(
                 &list
                     .entries
                     .iter()
                     .map(|entry| entry.id)
                     .collect::<Vec<_>>(),
                 index,
-            )
-        });
+            )),
+        };
         self.hovered_gap = None;
         self.cue_editor = Some(CueEditor {
             list_id,
-            session_revision: self.snapshot.session_revision,
-            mode,
-            marker,
+            target,
             highlighted: 0,
-            pending: None,
+            phase: CueEditPhase::Editing { error: None },
             drag_commands: HashSet::new(),
-            error: None,
         });
         self.cue_input.update(cx, |input, cx| {
             input.set_value(value, window, cx);
@@ -464,7 +586,7 @@ impl CueListsView {
     fn editor_order_pending(&self) -> bool {
         self.cue_editor
             .as_ref()
-            .and_then(|editor| editor.marker.as_ref())
+            .and_then(|editor| editor.target.marker())
             .is_some_and(CueMarker::is_pending)
     }
 
@@ -475,11 +597,11 @@ impl CueListsView {
         let Some(editor) = &self.cue_editor else {
             return;
         };
-        if editor.pending.is_some() {
+        if editor.phase.pending().is_some() {
             return;
         }
         let query = self.cue_input.read(cx).value().to_string();
-        let preferred = match editor.mode {
+        let preferred = match editor.target.mode() {
             CueEditorMode::Edit(id) => self
                 .active_entries()
                 .iter()
@@ -494,45 +616,40 @@ impl CueListsView {
             return;
         };
         let list_id = editor.list_id;
-        let session_revision = editor.session_revision;
-        let mode = editor.mode;
-        let index = editor.marker.as_ref().map(CueMarker::index);
+        let mode = editor.target.mode();
+        let index = editor.target.marker().map(CueMarker::index);
         let order: Vec<_> = self.active_entries().iter().map(|entry| entry.id).collect();
         let command_id = match mode {
-            CueEditorMode::Edit(entry_id) => self.dispatch(move |commands| {
-                Box::pin(async move {
-                    commands
-                        .edit_cue_entry(list_id, entry_id, scene_id, session_revision)
-                        .await
-                        .map(|_| ())
-                })
-            }),
-            CueEditorMode::Insert => self.dispatch(move |commands| {
-                Box::pin(async move {
-                    commands
-                        .insert_cue_entry(
-                            list_id,
-                            scene_id,
-                            index.unwrap_or(0),
-                            order,
-                            session_revision,
-                        )
-                        .await
-                        .map(|_| ())
-                })
-            }),
+            CueEditorMode::Edit(entry_id) => {
+                self.dispatcher
+                    .dispatch_persisted_edit(move |commands| async move {
+                        commands
+                            .edit_cue_entry(list_id, entry_id, scene_id)
+                            .await
+                            .map(|_| ())
+                    })
+            }
+            CueEditorMode::Insert => {
+                self.dispatcher
+                    .dispatch_persisted_edit(move |commands| async move {
+                        commands
+                            .insert_cue_entry(list_id, scene_id, index.unwrap_or(0), order)
+                            .await
+                            .map(|_| ())
+                    })
+            }
         };
         if let Some(editor) = &mut self.cue_editor {
-            editor.pending = Some(command_id);
+            editor.phase = CueEditPhase::Submitting(command_id);
         }
         cx.notify();
     }
 
     fn submit_name_editor(&mut self, cx: &mut Context<Self>) {
-        if self.pending_manage_command.is_some() {
+        if self.manager.pending_command().is_some() {
             return;
         }
-        let Some(editor) = self.name_editor else {
+        let Some(editor) = self.manager.name_editor() else {
             return;
         };
         let Some(name) = valid_name_editor_value(
@@ -543,14 +660,20 @@ impl CueListsView {
             return;
         };
         let command_id = match editor {
-            NameEditor::Create => self.dispatch(move |commands| {
-                Box::pin(async move { commands.create_cue_list(name).await.map(|_| ()) })
-            }),
-            NameEditor::Rename(id) => self.dispatch(move |commands| {
-                Box::pin(async move { commands.rename_cue_list(id, name).await.map(|_| ()) })
-            }),
+            NameEditor::Create => {
+                self.dispatcher
+                    .dispatch_persisted_edit(move |commands| async move {
+                        commands.create_cue_list(name).await.map(|_| ())
+                    })
+            }
+            NameEditor::Rename(id) => {
+                self.dispatcher
+                    .dispatch_persisted_edit(move |commands| async move {
+                        commands.rename_cue_list(id, name).await.map(|_| ())
+                    })
+            }
         };
-        self.pending_manage_command = Some((command_id, ManageCommand::Name(editor)));
+        self.manager.submit(command_id, ManageCommand::Name(editor));
         cx.notify();
     }
 
@@ -558,11 +681,13 @@ impl CueListsView {
         if self.manager_controls_inert() {
             return;
         }
-        if self.snapshot.active_cue_list_id.as_deref() != Some(id.to_string().as_str()) {
-            let command_id = self.dispatch(move |commands| {
-                Box::pin(async move { commands.set_active_cue_list(Some(id)).await.map(|_| ()) })
-            });
-            self.pending_manage_command = Some((command_id, ManageCommand::Activate));
+        if self.snapshot.active_cue_list_id != Some(id) {
+            let command_id = self
+                .dispatcher
+                .dispatch_persisted_edit(move |commands| async move {
+                    commands.set_active_cue_list(Some(id)).await.map(|_| ())
+                });
+            self.manager.submit(command_id, ManageCommand::Activate);
         }
         cx.notify();
     }
@@ -592,9 +717,10 @@ impl CueListsView {
         {
             return;
         }
-        self.dispatch(move |commands| {
-            Box::pin(async move { commands.cue_entry(Some(entry_id)).await.map(|_| ()) })
-        });
+        self.dispatcher
+            .dispatch_persisted_edit(move |commands| async move {
+                commands.cue_entry(Some(entry_id)).await.map(|_| ())
+            });
         self.selected_entry_id = None;
         cx.notify();
     }
@@ -645,8 +771,7 @@ impl CueListsView {
             scene.scene_index == Some(current.index) && scene.scene_name == current.name
         });
         let scene_id = scene.internal_scene_id;
-        let selected = self.snapshot.selected_scene_internal_id.as_deref()
-            == Some(scene_id.to_string().as_str());
+        let selected = self.snapshot.selected_scene_internal_id == Some(scene_id);
         let name: SharedString = scene.scene_name.clone().into();
         let selection_label = if selected {
             "Selected scene"
@@ -710,7 +835,7 @@ impl CueListsView {
             .on_click(move |_, window, cx| {
                 entity.update(cx, |this, cx| {
                     this.manage_return_focus = window.focused(cx);
-                    this.manage_open = true;
+                    this.manager = CueManager::Open(ManagerEditor::Idle);
                     this.manage_focus.focus(window, cx);
                     cx.notify();
                 });
@@ -782,8 +907,7 @@ impl CueListsView {
                 .child("No active cue list.")
                 .into_any_element();
         };
-        let projected_next_entry_id =
-            projected_entry_id(self.snapshot.cued_cue_entry_id.as_deref());
+        let projected_next_entry_id = self.snapshot.cued_cue_entry_id;
         let pending_go_count = self.go_submissions.borrow().presentation_pending_count();
         let pending_entry_ids =
             pending_cue_entry_ids(&list.entries, projected_next_entry_id, pending_go_count);
@@ -804,7 +928,7 @@ impl CueListsView {
                 if self
                     .cue_editor
                     .as_ref()
-                    .and_then(|editor| editor.marker.as_ref())
+                    .and_then(|editor| editor.target.marker())
                     .is_some_and(|marker| marker.index() == index)
                 {
                     items.push(self.render_cue_editor(cx));
@@ -817,7 +941,7 @@ impl CueListsView {
                     if self
                         .cue_editor
                         .as_ref()
-                        .is_some_and(|editor| editor.mode == CueEditorMode::Edit(entry.id))
+                        .is_some_and(|editor| editor.target.mode() == CueEditorMode::Edit(entry.id))
                     {
                         items.push(self.render_cue_editor(cx));
                     } else {
@@ -868,18 +992,18 @@ impl CueListsView {
         if let Some(marker) = self
             .cue_editor
             .as_mut()
-            .and_then(|editor| editor.marker.as_mut())
+            .and_then(|editor| editor.target.marker_mut())
         {
             marker.record_insert(index);
         }
-        let command_id = self.dispatch(move |commands| {
-            Box::pin(async move {
+        let command_id = self
+            .dispatcher
+            .dispatch_persisted_edit(move |commands| async move {
                 commands
                     .add_scene_to_active_cue_list(scene_id, index)
                     .await
                     .map(|_| ())
-            })
-        });
+            });
         if let Some(editor) = &mut self.cue_editor {
             editor.drag_commands.insert(command_id);
         }
@@ -901,7 +1025,7 @@ impl CueListsView {
         if let Some(marker) = self
             .cue_editor
             .as_mut()
-            .and_then(|editor| editor.marker.as_mut())
+            .and_then(|editor| editor.target.marker_mut())
         {
             if at_marker {
                 marker.record_move_to_marker(from);
@@ -915,9 +1039,11 @@ impl CueListsView {
             }
         }
         if changed {
-            let command_id = self.dispatch(move |commands| {
-                Box::pin(async move { commands.reorder_cue_entries(ids).await.map(|_| ()) })
-            });
+            let command_id = self
+                .dispatcher
+                .dispatch_persisted_edit(move |commands| async move {
+                    commands.reorder_cue_entries(ids).await.map(|_| ())
+                });
             if let Some(editor) = &mut self.cue_editor {
                 editor.drag_commands.insert(command_id);
             }
@@ -1047,7 +1173,7 @@ impl CueListsView {
             return div().into_any_element();
         };
         let query = self.cue_input.read(cx).value().to_string();
-        let preferred = match editor.mode {
+        let preferred = match editor.target.mode() {
             CueEditorMode::Edit(id) => self
                 .active_entries()
                 .iter()
@@ -1064,7 +1190,7 @@ impl CueListsView {
             .flex()
             .items_center()
             .justify_center()
-            .disabled(editor.pending.is_some())
+            .disabled(editor.phase.pending().is_some())
             .accessibility_label("Cancel scene search")
             .text_color(rgb(theme::CONSOLE_MUTED))
             .hover(|style| {
@@ -1101,7 +1227,7 @@ impl CueListsView {
                             .pl(px(theme::CUE_EDITOR_INPUT_TEXT_PADDING))
                             .focus_bordered(false)
                             .suffix(cancel)
-                            .disabled(editor.pending.is_some())
+                            .disabled(editor.phase.pending().is_some())
                             .id("cue-inline-search")
                             .aria_label("Search scenes"),
                     ),
@@ -1115,13 +1241,13 @@ impl CueListsView {
                     .child("Updating cue order…"),
             );
         }
-        if let Some(error) = &editor.error {
+        if let Some(error) = editor.phase.error() {
             panel = panel.child(
                 div()
                     .pl(px(theme::CUE_ARROW_WIDTH))
                     .py_1()
                     .text_color(rgb(theme::STATUS_DANGER))
-                    .child(error.clone()),
+                    .child(error.to_string()),
             );
         }
         if results.is_empty() {
@@ -1148,7 +1274,7 @@ impl CueListsView {
             let entity = cx.entity();
             panel = panel.child(
                 BaseButton::new(format!("cue-result-{index}"))
-                    .disabled(editor.pending.is_some() || updating_order)
+                    .disabled(editor.phase.pending().is_some() || updating_order)
                     .h(px(theme::CUE_RESULT_HEIGHT))
                     .selected(editor.highlighted == index)
                     .accessibility_label(format!(
@@ -1210,7 +1336,7 @@ impl CueListsView {
         }
         let entity = cx.entity();
         let reorder_entity = cx.entity();
-        let editor_mode = editor.mode;
+        let editor_mode = editor.target.mode();
         panel
             .when(matches!(editor_mode, CueEditorMode::Edit(_)), |panel| {
                 let CueEditorMode::Edit(entry_id) = editor_mode else {
@@ -1232,7 +1358,7 @@ impl CueListsView {
                         CueEditorMode::Insert => this
                             .cue_editor
                             .as_ref()
-                            .and_then(|editor| editor.marker.as_ref())
+                            .and_then(|editor| editor.target.marker())
                             .and_then(|marker| {
                                 reordered_to_gap(this.active_entries(), from, marker.index())
                             }),
@@ -1254,7 +1380,7 @@ impl CueListsView {
                         CueEditorMode::Insert => this
                             .cue_editor
                             .as_ref()
-                            .and_then(|editor| editor.marker.as_ref().map(CueMarker::index)),
+                            .and_then(|editor| editor.target.marker().map(CueMarker::index)),
                     };
                     if let Some(index) = index {
                         this.add_scene_at(scene_id, index, cx);
@@ -1280,8 +1406,7 @@ impl CueListsView {
                 scene.scene_index == Some(current.index) && scene.scene_name == current.name
             })
         });
-        let current =
-            projected_entry_id(self.snapshot.current_cue_entry_id.as_deref()) == Some(entry.id);
+        let current = self.snapshot.current_cue_entry_id == Some(entry.id);
         let arrow = cue_arrow_state(current, next, pending);
         let selected = self.selected_entry_id == Some(entry.id);
         let scene_name = scene.map_or("Missing scene", |scene| scene.scene_name.as_str());
@@ -1478,11 +1603,11 @@ impl CueListsView {
                                     if this.editor_order_pending() {
                                         return;
                                     }
-                                    this.dispatch(move |commands| {
-                                        Box::pin(async move {
+                                    this.dispatcher.dispatch_persisted_edit(
+                                        move |commands| async move {
                                             commands.remove_cue_entry(entry_id).await.map(|_| ())
-                                        })
-                                    });
+                                        },
+                                    );
                                     if this.selected_entry_id == Some(entry_id) {
                                         this.selected_entry_id = None;
                                     }
@@ -1525,7 +1650,8 @@ impl CueListsView {
                     }
                     this.name_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
-                    this.name_editor = Some(NameEditor::Create);
+                    this.manager
+                        .set_editor(ManagerEditor::Naming(NameEditor::Create));
                     this.name_input.read(cx).focus_handle(cx).focus(window, cx);
                     cx.notify();
                 });
@@ -1593,12 +1719,13 @@ impl CueListsView {
                                     .into_iter()
                                     .map(|list| self.render_manage_row(list, cx)),
                             )
-                            .when(self.name_editor == Some(NameEditor::Create), |rows| {
-                                rows.child(self.render_create_row(cx))
-                            })
+                            .when(
+                                self.manager.name_editor() == Some(NameEditor::Create),
+                                |rows| rows.child(self.render_create_row(cx)),
+                            )
                             .child(vertical_scrollbar_overlay(&self.manager_scroll)),
                     )
-                    .when_some(self.pending_delete, |panel, id| {
+                    .when_some(self.manager.pending_delete(), |panel, id| {
                         panel.child(self.render_delete_confirmation(id, cx))
                     }),
             )
@@ -1606,13 +1733,12 @@ impl CueListsView {
 
     fn render_manage_row(&self, list: CueList, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let manager_inert = self.manager_controls_inert();
-        let active =
-            self.snapshot.active_cue_list_id.as_deref() == Some(list.id.to_string().as_str());
+        let active = self.snapshot.active_cue_list_id == Some(list.id);
         let id = list.id;
         let editor = NameEditor::Rename(id);
-        let renaming = self.name_editor == Some(editor);
+        let renaming = self.manager.name_editor() == Some(editor);
         let submitting = matches!(
-            self.pending_manage_command,
+            self.manager.pending_command(),
             Some((_, ManageCommand::Name(pending))) if pending == editor
         );
         let can_save = valid_name_editor_value(
@@ -1660,13 +1786,12 @@ impl CueListsView {
                             return;
                         }
                         if let Some(ids) = reordered_ids(&this.snapshot.cue_lists, from, id) {
-                            let command_id = this.dispatch(move |commands| {
-                                Box::pin(async move {
+                            let command_id = this.dispatcher.dispatch_persisted_edit(
+                                move |commands| async move {
                                     commands.reorder_cue_lists(ids).await.map(|_| ())
-                                })
-                            });
-                            this.pending_manage_command =
-                                Some((command_id, ManageCommand::Reorder));
+                                },
+                            );
+                            this.manager.submit(command_id, ManageCommand::Reorder);
                         }
                         cx.notify();
                     });
@@ -1726,10 +1851,10 @@ impl CueListsView {
                         .disabled(submitting)
                         .on_click(move |_, window, cx| {
                             cancel_entity.update(cx, |this, cx| {
-                                if this.pending_manage_command.is_some() {
+                                if this.manager.pending_command().is_some() {
                                     return;
                                 }
-                                this.name_editor = None;
+                                this.manager.clear_editor();
                                 this.manage_focus.focus(window, cx);
                                 cx.notify();
                             });
@@ -1784,8 +1909,8 @@ impl CueListsView {
                                     .iter()
                                     .find(|list| list.id == id)
                                     .map_or("", |list| list.name.as_str());
-                                this.name_editor = Some(NameEditor::Rename(id));
-                                this.pending_delete = None;
+                                this.manager
+                                    .set_editor(ManagerEditor::Naming(NameEditor::Rename(id)));
                                 this.name_input.update(cx, |input, cx| {
                                     input.set_value(value, window, cx);
                                     input.select_all(window, cx);
@@ -1808,8 +1933,7 @@ impl CueListsView {
                                 if this.manager_controls_inert() {
                                     return;
                                 }
-                                this.pending_delete = Some(id);
-                                this.name_editor = None;
+                                this.manager.set_editor(ManagerEditor::Deleting(id));
                                 this.nested_focus.focus(window, cx);
                                 cx.notify();
                             });
@@ -1824,7 +1948,7 @@ impl CueListsView {
         let cancel_entity = cx.entity();
         let editor = NameEditor::Create;
         let submitting = matches!(
-            self.pending_manage_command,
+            self.manager.pending_command(),
             Some((_, ManageCommand::Name(pending))) if pending == editor
         );
         let can_save = valid_name_editor_value(
@@ -1862,7 +1986,7 @@ impl CueListsView {
                     .disabled(submitting)
                     .on_click(move |_, window, cx| {
                         cancel_entity.update(cx, |this, cx| {
-                            this.name_editor = None;
+                            this.manager.clear_editor();
                             this.manage_focus.focus(window, cx);
                             cx.notify();
                         });
@@ -1891,7 +2015,7 @@ impl CueListsView {
         let cancel_entity = cx.entity();
         let delete_entity = cx.entity();
         let submitting = matches!(
-            self.pending_manage_command,
+            self.manager.pending_command(),
             Some((_, ManageCommand::Delete(pending))) if pending == id
         );
         div()
@@ -1922,7 +2046,7 @@ impl CueListsView {
                             .disabled(submitting)
                             .on_click(move |_, window, cx| {
                                 cancel_entity.update(cx, |this, cx| {
-                                    this.pending_delete = None;
+                                    this.manager.clear_editor();
                                     this.manage_focus.focus(window, cx);
                                     cx.notify();
                                 });
@@ -1936,17 +2060,16 @@ impl CueListsView {
                             .disabled(submitting)
                             .on_click(move |_, _, cx| {
                                 delete_entity.update(cx, |this, cx| {
-                                    if this.pending_manage_command.is_some() {
+                                    if this.manager.pending_command().is_some() {
                                         return;
                                     }
                                     if this.snapshot.cue_lists.iter().any(|list| list.id == id) {
-                                        let command_id = this.dispatch(move |commands| {
-                                            Box::pin(async move {
+                                        let command_id = this.dispatcher.dispatch_persisted_edit(
+                                            move |commands| async move {
                                                 commands.delete_cue_list(id).await.map(|_| ())
-                                            })
-                                        });
-                                        this.pending_manage_command =
-                                            Some((command_id, ManageCommand::Delete(id)));
+                                            },
+                                        );
+                                        this.manager.submit(command_id, ManageCommand::Delete(id));
                                         cx.notify();
                                     }
                                 });
@@ -1955,9 +2078,6 @@ impl CueListsView {
             )
     }
 }
-
-type CommandFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 
 impl Render for CueListsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1978,7 +2098,7 @@ impl Render for CueListsView {
                     .child(self.render_scene_library(cx))
                     .child(self.render_cue_pane(cx)),
             )
-            .when(self.manage_open, |root| {
+            .when(self.manager.is_open(), |root| {
                 root.child(self.render_manage_overlay(cx))
             })
     }
@@ -2013,19 +2133,16 @@ fn manager_controls_inert(
 }
 
 fn active_cue_list(snapshot: &AppViewState) -> Option<&CueList> {
-    let active = snapshot.active_cue_list_id.as_deref()?;
-    snapshot
-        .cue_lists
-        .iter()
-        .find(|list| list.id.to_string() == active)
+    let active = snapshot.active_cue_list_id?;
+    snapshot.cue_lists.iter().find(|list| list.id == active)
 }
 
 fn selected_scene_config(snapshot: &AppViewState) -> Option<&SceneConfig> {
-    let selected_id = snapshot.selected_scene_internal_id.as_deref()?;
+    let selected_id = snapshot.selected_scene_internal_id?;
     snapshot
         .scene_configs
         .iter()
-        .find(|scene| scene.internal_scene_id.to_string() == selected_id)
+        .find(|scene| scene.internal_scene_id == selected_id)
 }
 
 fn scene_by_id(snapshot: &AppViewState, scene_id: Uuid) -> Option<&SceneConfig> {
@@ -2033,17 +2150,6 @@ fn scene_by_id(snapshot: &AppViewState, scene_id: Uuid) -> Option<&SceneConfig> 
         .scene_configs
         .iter()
         .find(|scene| scene.internal_scene_id == scene_id)
-}
-
-#[cfg(test)]
-fn valid_cued_entry(snapshot: &AppViewState) -> Option<&CueEntry> {
-    let cued = snapshot.cued_cue_entry_id.as_deref()?;
-    let entry = active_cue_list(snapshot)?
-        .entries
-        .iter()
-        .find(|entry| entry.id.to_string() == cued)?;
-    scene_by_id(snapshot, entry.scene_internal_id)?;
-    Some(entry)
 }
 
 trait StableId {
@@ -2077,10 +2183,6 @@ impl CueArrowState {
             Self::Pending => theme::STATUS_WARNING,
         }
     }
-}
-
-fn projected_entry_id(id: Option<&str>) -> Option<Uuid> {
-    id.and_then(|id| Uuid::parse_str(id).ok())
 }
 
 /// Presentation-pending GO submissions turn the projected Next row and its successors into pending
@@ -2165,7 +2267,37 @@ fn reordered_ids<T: StableId>(items: &[T], from: Uuid, to: Uuid) -> Option<Vec<U
 
 #[cfg(test)]
 mod tests {
+    use super::super::shell::resolve_next_scene;
     use super::*;
+
+    #[test]
+    fn manager_command_retains_retry_context_and_ignores_unrelated_completion() {
+        let mut manager = CueManager::Open(ManagerEditor::Naming(NameEditor::Create));
+        manager.submit(7, ManageCommand::Name(NameEditor::Create));
+        assert!(manager.complete(6).is_none());
+        assert!(manager.pending_command().is_some());
+        assert!(matches!(
+            manager.complete(7),
+            Some(ManageCommand::Name(NameEditor::Create))
+        ));
+        assert_eq!(manager.name_editor(), Some(NameEditor::Create));
+        manager.clear_editor();
+        assert!(manager.name_editor().is_none());
+    }
+
+    #[test]
+    fn manager_target_removal_keeps_the_in_flight_command_owned() {
+        let mut manager = CueManager::Open(ManagerEditor::Deleting(id(1)));
+        manager.submit(8, ManageCommand::Delete(id(1)));
+        manager.clear_editor();
+        assert!(manager.pending_delete().is_none());
+        assert_eq!(manager.pending_command().map(|(id, _)| id), Some(8));
+        assert!(matches!(
+            manager.complete(8),
+            Some(ManageCommand::Delete(_))
+        ));
+        assert!(manager.is_open());
+    }
 
     #[test]
     fn gap_reorder_places_entry_before_gap_without_shifting_it() {
@@ -2294,11 +2426,11 @@ mod tests {
                 name: "Main".into(),
                 entries: vec![cue.clone()],
             }],
-            active_cue_list_id: Some(list_id.to_string()),
-            cued_cue_entry_id: Some(cue.id.to_string()),
+            active_cue_list_id: Some(list_id),
+            cued_cue_entry_id: Some(cue.id),
             ..Default::default()
         };
-        assert!(valid_cued_entry(&snapshot).is_none());
+        assert!(resolve_next_scene(&snapshot, 0).is_none());
         snapshot.scene_configs.push(SceneConfig {
             internal_scene_id: cue.scene_internal_id,
             scene_index: Some(0),
@@ -2309,11 +2441,11 @@ mod tests {
             scope_toggles: Default::default(),
         });
         assert_eq!(
-            valid_cued_entry(&snapshot).map(|entry| entry.id),
-            Some(cue.id)
+            resolve_next_scene(&snapshot, 0).map(|scene| scene.internal_scene_id),
+            Some(cue.scene_internal_id)
         );
-        snapshot.active_cue_list_id = Some(id(99).to_string());
-        assert!(valid_cued_entry(&snapshot).is_none());
+        snapshot.active_cue_list_id = Some(id(99));
+        assert!(resolve_next_scene(&snapshot, 0).is_none());
     }
 
     #[test]
@@ -2361,12 +2493,5 @@ mod tests {
             valid_name_editor_value(NameEditor::Create, "   ", &lists),
             None
         );
-    }
-
-    #[test]
-    fn scene_numbers_match_console_one_based_format() {
-        assert_eq!(format_scene_number(None), "---");
-        assert_eq!(format_scene_number(Some(0)), "001");
-        assert_eq!(format_scene_number(Some(11)), "012");
     }
 }

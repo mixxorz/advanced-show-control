@@ -52,15 +52,14 @@ pub fn backup_folder() -> PathBuf {
 
 fn default_show_folder_from(document_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> PathBuf {
     document_dir
-        .or_else(|| home_dir.as_ref().map(|home| home.join("Documents")))
-        .or(home_dir)
+        .or_else(|| home_dir.map(|home| home.join("Documents")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Advanced Show Control")
 }
 
 fn backup_folder_from(data_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> PathBuf {
     data_dir
-        .or_else(|| home_dir.clone())
+        .or(home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(app_data_folder_name())
         .join("backups")
@@ -85,39 +84,48 @@ fn app_data_folder_name() -> &'static str {
 /// the reserved temporary backup.
 fn create_backup(path: &Path, backup_dir: &Path) -> Result<(), String> {
     let timestamp = crate::time::current_timestamp_millis();
-    let (candidate, staged_path, mut dest) =
-        reserve_unique_backup_file(backup_dir, path, &timestamp)?;
-
+    let (candidate, staged_path, dest) = reserve_unique_backup_file(backup_dir, path, &timestamp)?;
     let backup_result = (|| -> Result<(), String> {
-        let mut source = fs::File::open(path)
-            .map_err(|err| format!("Failed to open source session {}: {err}", path.display()))?;
-
-        io::copy(&mut source, &mut dest).map_err(|err| {
-            format!(
-                "Failed to create backup {} from {}: {err}",
-                candidate.display(),
-                path.display()
-            )
-        })?;
-
-        dest.sync_all().map_err(|err| {
-            format!(
-                "Failed to flush backup {} from {}: {err}",
-                candidate.display(),
-                path.display()
-            )
-        })?;
-        drop(dest);
-
-        fs::rename(&staged_path, &candidate).map_err(|err| {
-            format!(
-                "Failed to publish backup {} from {}: {err}",
-                candidate.display(),
-                staged_path.display()
-            )
-        })?;
-
-        prune_old_backups(backup_dir, path, MAX_BACKUPS_PER_SHOW_FILE)
+        let mut phase = BackupPublication::Reserved(dest);
+        loop {
+            phase = match phase {
+                BackupPublication::Reserved(mut dest) => {
+                    let mut source = fs::File::open(path).map_err(|err| {
+                        format!("Failed to open source session {}: {err}", path.display())
+                    })?;
+                    io::copy(&mut source, &mut dest).map_err(|err| {
+                        format!(
+                            "Failed to create backup {} from {}: {err}",
+                            candidate.display(),
+                            path.display()
+                        )
+                    })?;
+                    dest.sync_all().map_err(|err| {
+                        format!(
+                            "Failed to flush backup {} from {}: {err}",
+                            candidate.display(),
+                            path.display()
+                        )
+                    })?;
+                    // Closing is part of the transition, before Windows publication.
+                    drop(dest);
+                    BackupPublication::Synced
+                }
+                BackupPublication::Synced => {
+                    fs::rename(&staged_path, &candidate).map_err(|err| {
+                        format!(
+                            "Failed to publish backup {} from {}: {err}",
+                            candidate.display(),
+                            staged_path.display()
+                        )
+                    })?;
+                    BackupPublication::Published
+                }
+                BackupPublication::Published => {
+                    return prune_old_backups(backup_dir, path, MAX_BACKUPS_PER_SHOW_FILE);
+                }
+            };
+        }
     })();
 
     if backup_result.is_err() {
@@ -125,6 +133,13 @@ fn create_backup(path: &Path, backup_dir: &Path) -> Result<(), String> {
     }
 
     backup_result
+}
+
+// Publication cannot be reached while the reserved file handle is still open.
+enum BackupPublication {
+    Reserved(fs::File),
+    Synced,
+    Published,
 }
 
 fn prune_old_backups(
@@ -157,7 +172,7 @@ fn prune_old_backups(
         })
         .collect();
 
-    for path in prune_backup_entries(backups, max_backups).into_iter() {
+    for path in prune_backup_entries(backups, max_backups) {
         let _ = fs::remove_file(path);
     }
 
@@ -189,12 +204,7 @@ fn is_generated_backup_prefix(prefix: &str) -> bool {
     let Some((timestamp, collision)) = prefix.split_once("__backup") else {
         return false;
     };
-    is_canonical_decimal(timestamp)
-        && is_canonical_decimal(collision)
-        && collision
-            .as_bytes()
-            .first()
-            .is_some_and(|digit| *digit != b'0')
+    is_canonical_decimal(timestamp) && is_canonical_decimal(collision) && collision != "0"
 }
 
 fn is_canonical_decimal(value: &str) -> bool {
@@ -334,6 +344,21 @@ mod tests {
         assert_eq!(
             default_show_folder_from(None, Some(home.clone())),
             home.join("Documents").join("Advanced Show Control")
+        );
+    }
+
+    #[test]
+    fn default_show_folder_prefers_documents_and_handles_missing_directories() {
+        assert_eq!(
+            default_show_folder_from(
+                Some(PathBuf::from("/documents")),
+                Some(PathBuf::from("/home"))
+            ),
+            PathBuf::from("/documents/Advanced Show Control")
+        );
+        assert_eq!(
+            default_show_folder_from(None, None),
+            PathBuf::from("./Advanced Show Control")
         );
     }
 

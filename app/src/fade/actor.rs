@@ -14,7 +14,7 @@ use crate::fade::commands::{
 use crate::fade::events::FadeEvent;
 use crate::fade::state::{EngineState, PingGateProgress, READINESS_PINGS_REQUIRED};
 use crate::fade::tick::{ActiveTarget, ActiveTargetInit, TICK_HZ};
-use crate::fade::types::{FadeParameter, FadeTarget};
+use crate::fade::types::FadeParameter;
 use crate::lv1::{
     Lv1ActorHandle, Lv1Command, Lv1Connection, Lv1Event, Lv1ParameterWrite, Lv1WriteParameter,
 };
@@ -47,7 +47,7 @@ struct ZeroDurationCommit {
     ping_sequence: u64,
     snapshot_at: Instant,
     observed_pings: VecDeque<ObservedPing>,
-    readiness_lagged: bool,
+    continuity: FactContinuity,
 }
 
 enum PendingWriteKind {
@@ -66,6 +66,98 @@ struct PendingWrite {
         >,
     >,
     kind: PendingWriteKind,
+}
+
+/// Only this state owns a proposal before mailbox capacity is granted.
+/// Consuming it yields the commit token; cancellation drops it without committing targets.
+enum WriteAdmission {
+    Idle,
+    WaitingForCapacity(Box<PendingWrite>),
+}
+
+impl WriteAdmission {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Idle => None,
+            Self::WaitingForCapacity(pending) => pending.deadline(),
+        }
+    }
+
+    async fn reserve(
+        &mut self,
+    ) -> Result<tokio::sync::mpsc::OwnedPermit<Lv1Command>, AppCommandError> {
+        match self {
+            Self::WaitingForCapacity(pending) => pending.admission.as_mut().await,
+            Self::Idle => std::future::pending().await,
+        }
+    }
+
+    fn take(&mut self) -> Option<PendingWrite> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::WaitingForCapacity(pending) => Some(*pending),
+        }
+    }
+}
+
+/// Owns ticker lifetime and exactly-once completion for an admission epoch.
+/// Readiness is orthogonal: it may remain installed after the last target is removed.
+enum FadeExecution {
+    Idle,
+    Running(tokio::time::Interval),
+    Completed,
+    Aborted,
+}
+
+impl FadeExecution {
+    fn start(&mut self) {
+        let mut interval = tokio::time::interval(Duration::from_millis(1000 / TICK_HZ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        *self = Self::Running(interval);
+    }
+
+    fn stop_clock(&mut self) {
+        if matches!(self, Self::Running(_)) {
+            *self = Self::Idle;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+
+    fn abort(&mut self) {
+        *self = Self::Aborted;
+    }
+
+    fn write_failed(&mut self) {
+        // A failed proposal stops ticking but does not reopen a completed epoch.
+        if !matches!(self, Self::Completed) {
+            *self = Self::Aborted;
+        }
+    }
+
+    fn complete(&mut self) -> bool {
+        if matches!(self, Self::Completed) {
+            false
+        } else {
+            *self = Self::Completed;
+            true
+        }
+    }
+
+    async fn tick(&mut self) {
+        match self {
+            Self::Running(interval) => {
+                interval.tick().await;
+            }
+            Self::Idle | Self::Completed | Self::Aborted => std::future::pending().await,
+        }
+    }
 }
 
 enum RecallSceneFadeAdmission {
@@ -93,13 +185,12 @@ pub fn build_engine(
     lv1: Lv1ActorHandle,
 ) -> (FadeEngineHandle, FadeEngineTask) {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
-    let handle = cmd_tx;
     let task = FadeEngineTask {
         connection: Lv1Connection::new(lv1, runtime_generation, generation),
         event_bus,
         cmd_rx,
     };
-    (handle, task)
+    (cmd_tx, task)
 }
 
 /**
@@ -143,6 +234,12 @@ pub fn build_engine(
  * `ChannelCompleted` facts, followed by at most one `FadeCompleted` when no targets remain.
  */
 /**
+ * @cc [owner:mixxorz,label:product;safety] exact-final-value
+ * A completed or explicitly finished target MUST propose its configured target exactly, bypassing
+ * minimum-delta suppression. Only after generation-fenced write admission MAY the engine commit
+ * that exact expected value and publish target completion.
+ */
+/**
  * @cc [owner:mixxorz,label:product] targetless-zero-duration-events
  * After an admitted targetless or zero-duration recall, the engine MUST publish `FadeStarted` only
  * when active targets remain. With no active targets it MUST defer terminal completion while a
@@ -157,20 +254,17 @@ async fn run_engine(
     let generation = connection.generation();
     let mut app_events = event_bus.subscribe();
     let mut state = EngineState::new(event_bus.clone(), generation);
-    let mut tick_interval: Option<tokio::time::Interval> = None;
-    let mut fade_completed_emitted = false;
-    let mut pending_write: Option<PendingWrite> = None;
+    let mut execution = FadeExecution::Idle;
+    let mut pending_write = WriteAdmission::Idle;
     let mut deferred_commands = VecDeque::new();
 
     loop {
-        let accepts_new_work = pending_write.is_none();
+        let accepts_new_work = pending_write.is_idle();
         let tick_fut = async {
-            match (tick_interval.as_mut(), accepts_new_work) {
-                (Some(interval), true) => {
-                    interval.tick().await;
-                    true
-                }
-                _ => std::future::pending::<bool>().await,
+            if accepts_new_work {
+                execution.tick().await;
+            } else {
+                std::future::pending::<()>().await;
             }
         };
         let command_fut = async {
@@ -183,24 +277,11 @@ async fn run_engine(
                 cmd_rx.recv().await
             }
         };
-        let readiness_deadline = [
-            state.readiness_deadline(),
-            pending_write.as_ref().and_then(PendingWrite::deadline),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let pending_admission_fut = async {
-            match pending_write.as_mut() {
-                Some(pending) => Some(pending.admission.as_mut().await),
-                None => {
-                    std::future::pending::<
-                        Option<Result<tokio::sync::mpsc::OwnedPermit<Lv1Command>, AppCommandError>>,
-                    >()
-                    .await
-                }
-            }
-        };
+        let readiness_deadline = [state.readiness_deadline(), pending_write.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
+        let pending_admission_fut = pending_write.reserve();
         let readiness_timeout_fut = async move {
             match readiness_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -213,14 +294,13 @@ async fn run_engine(
             _ = readiness_timeout_fut => {
                 handle_readiness_timeout(
                     &mut state,
-                    &mut tick_interval,
-                    &mut fade_completed_emitted,
+                    &mut execution,
                 );
                 cancel_expired_pending_write(&mut pending_write);
             }
 
             cmd = command_fut => {
-                if pending_write.is_some() {
+                if !pending_write.is_idle() {
                     match cmd {
                         None => break,
                         Some(command) => deferred_commands.push_back(command),
@@ -238,8 +318,7 @@ async fn run_engine(
                             let mut context = EventContext {
                                 generation,
                                 state: &mut state,
-                                tick_interval: &mut tick_interval,
-                                fade_completed_emitted: &mut fade_completed_emitted,
+                                execution: &mut execution,
                             };
                             handle_recall_scene_fade(
                                 &connection,
@@ -257,8 +336,7 @@ async fn run_engine(
                                 let result = finish_recall_admission(
                                     &connection,
                                     &mut state,
-                                    &mut tick_interval,
-                                    &mut fade_completed_emitted,
+                                    &mut execution,
                                     outcome,
                                     RecallLogContext {
                                         scene_index,
@@ -273,10 +351,10 @@ async fn run_engine(
                                 }
                             }
                             Ok(RecallSceneFadeAdmission::ZeroDuration(commit)) => {
-                                pending_write = Some(PendingWrite {
+                                pending_write = WriteAdmission::WaitingForCapacity(Box::new(PendingWrite {
                                     admission: reserve_for_write(connection.clone()),
                                     kind: PendingWriteKind::ZeroDuration { commit, reply },
-                                });
+                                }));
                             }
                             Err(error) => {
                                 if let Some(reply) = reply {
@@ -290,8 +368,7 @@ async fn run_engine(
                             let mut context = EventContext {
                                 generation,
                                 state: &mut state,
-                                tick_interval: &mut tick_interval,
-                                fade_completed_emitted: &mut fade_completed_emitted,
+                                execution: &mut execution,
                             };
                             handle_wait_for_recall_readiness(
                                 &connection,
@@ -309,14 +386,13 @@ async fn run_engine(
                 }
             }
 
-            Some(admission) = pending_admission_fut => {
+            admission = pending_admission_fut => {
                 let effect = drain_ready_app_events(
                     &mut app_events,
                     &mut EventContext {
                         generation,
                         state: &mut state,
-                        tick_interval: &mut tick_interval,
-                        fade_completed_emitted: &mut fade_completed_emitted,
+                        execution: &mut execution,
                     },
                 );
                 if effect != AppEventEffect::Continue {
@@ -330,8 +406,7 @@ async fn run_engine(
                 finish_pending_write(
                     &connection,
                     &mut state,
-                    &mut tick_interval,
-                    &mut fade_completed_emitted,
+                    &mut execution,
                     pending.kind,
                     admission,
                 ).await;
@@ -344,8 +419,7 @@ async fn run_engine(
                     &mut EventContext {
                         generation,
                         state: &mut state,
-                        tick_interval: &mut tick_interval,
-                        fade_completed_emitted: &mut fade_completed_emitted,
+                        execution: &mut execution,
                     },
                 );
                 if effect != AppEventEffect::Continue {
@@ -384,15 +458,15 @@ async fn run_engine(
                     if let Err(error) = connection.ensure_current().await {
                         abort_after_write_failure(
                             &mut state,
-                            &mut tick_interval,
+                            &mut execution,
                             error,
                         );
                     }
                 } else {
-                    pending_write = Some(PendingWrite {
+                    pending_write = WriteAdmission::WaitingForCapacity(Box::new(PendingWrite {
                         admission: reserve_for_write(connection.clone()),
                         kind: PendingWriteKind::Tick(writes),
-                    });
+                    }));
                 }
             }
         }
@@ -427,8 +501,7 @@ fn reserve_for_write(
 async fn finish_recall_admission(
     connection: &Lv1Connection,
     state: &mut EngineState,
-    tick_interval: &mut Option<tokio::time::Interval>,
-    fade_completed_emitted: &mut bool,
+    execution: &mut FadeExecution,
     outcome: RecallSceneFadeOutcome,
     log_context: RecallLogContext<'_>,
 ) -> Result<(), AppCommandError> {
@@ -441,11 +514,7 @@ async fn finish_recall_admission(
     connection
         .if_current(|| {
             if state.is_active() {
-                let mut interval =
-                    tokio::time::interval(Duration::from_millis(1000 / TICK_HZ));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                *tick_interval = Some(interval);
-                *fade_completed_emitted = false;
+                execution.start();
                 match outcome {
                     RecallSceneFadeOutcome::Started => tracing::info!(event = "fade_started", scene_index, scene_name, duration_ms, target_count, "Fade started for {}: {} ({} targets, {} ms)", scene_index, scene_name, target_count, duration_ms),
                     RecallSceneFadeOutcome::Finishing { target_count } => tracing::info!(event = "fade_same_scene_finishing", scene_index, scene_name, target_count, "Repeated scene recall is finishing active fade targets for {}: {} ({} targets)", scene_index, scene_name, target_count),
@@ -453,9 +522,9 @@ async fn finish_recall_admission(
                 }
                 state.fan_out(FadeEvent::FadeStarted);
             } else {
-                *tick_interval = None;
+                execution.stop_clock();
                 if !state.is_waiting_for_readiness() {
-                    complete_fade(tick_interval, state, fade_completed_emitted);
+                    complete_fade(execution, state);
                 }
             }
         })
@@ -466,8 +535,7 @@ async fn finish_recall_admission(
 async fn finish_pending_write(
     connection: &Lv1Connection,
     state: &mut EngineState,
-    tick_interval: &mut Option<tokio::time::Interval>,
-    fade_completed_emitted: &mut bool,
+    execution: &mut FadeExecution,
     kind: PendingWriteKind,
     admission: Result<tokio::sync::mpsc::OwnedPermit<Lv1Command>, AppCommandError>,
 ) {
@@ -511,7 +579,7 @@ async fn finish_pending_write(
             };
             if let Err(error) = result {
                 report_write_error(connection, &state.event_bus, &error).await;
-                abort_after_write_failure(state, tick_interval, error);
+                abort_after_write_failure(state, execution, error);
                 return;
             }
             let committed = connection
@@ -534,11 +602,13 @@ async fn finish_pending_write(
                             });
                         }
                     }
-                    maybe_complete_fade(tick_interval, state, fade_completed_emitted);
+                    if !state.is_active() {
+                        complete_fade(execution, state);
+                    }
                 })
                 .await;
             if committed.is_none() {
-                abort_after_write_failure(state, tick_interval, AppCommandError::StaleGeneration);
+                abort_after_write_failure(state, execution, AppCommandError::StaleGeneration);
             }
         }
         PendingWriteKind::ZeroDuration { commit, reply } => {
@@ -580,8 +650,7 @@ async fn finish_pending_write(
                         finish_recall_admission(
                             connection,
                             state,
-                            tick_interval,
-                            fade_completed_emitted,
+                            execution,
                             RecallSceneFadeOutcome::Started,
                             RecallLogContext {
                                 scene_index,
@@ -610,7 +679,7 @@ async fn commit_zero_duration(
         .if_current(|| {
             ensure_recall_deadline(commit.readiness.deadline)?;
             for target in &commit.config.targets {
-                state.channels.retain(|active| active.key != target.key());
+                state.release_target(&target.key());
                 state.fan_out(FadeEvent::ChannelCompleted {
                     group: target.group,
                     channel: target.channel,
@@ -628,7 +697,7 @@ async fn commit_zero_duration(
                         now: commit.snapshot_at,
                         readiness: commit.readiness,
                         observed_pings: &commit.observed_pings,
-                        readiness_lagged: commit.readiness_lagged,
+                        continuity: commit.continuity,
                     },
                 );
             }
@@ -640,7 +709,7 @@ async fn commit_zero_duration(
 
 fn abort_after_write_failure(
     state: &mut EngineState,
-    tick_interval: &mut Option<tokio::time::Interval>,
+    execution: &mut FadeExecution,
     error: AppCommandError,
 ) {
     let reason = if error == AppCommandError::StaleGeneration {
@@ -656,11 +725,11 @@ fn abort_after_write_failure(
         });
     }
     state.cancel_runtime_work(reason);
-    *tick_interval = None;
+    execution.write_failed();
     state.fan_out(FadeEvent::FadeAborted);
 }
 
-fn cancel_pending_write(pending: &mut Option<PendingWrite>, effect: AppEventEffect) {
+fn cancel_pending_write(pending: &mut WriteAdmission, effect: AppEventEffect) {
     let Some(PendingWrite {
         kind: PendingWriteKind::ZeroDuration { reply, .. },
         ..
@@ -674,10 +743,9 @@ fn cancel_pending_write(pending: &mut Option<PendingWrite>, effect: AppEventEffe
     }
 }
 
-fn cancel_expired_pending_write(pending: &mut Option<PendingWrite>) {
+fn cancel_expired_pending_write(pending: &mut WriteAdmission) {
     if pending
-        .as_ref()
-        .and_then(PendingWrite::deadline)
+        .deadline()
         .is_none_or(|deadline| Instant::now() < deadline)
     {
         return;
@@ -694,40 +762,19 @@ fn cancel_expired_pending_write(pending: &mut Option<PendingWrite>) {
     }
 }
 
-fn maybe_complete_fade(
-    tick_interval: &mut Option<tokio::time::Interval>,
-    state: &mut EngineState,
-    fade_completed_emitted: &mut bool,
-) {
-    if !state.is_active() {
-        complete_fade(tick_interval, state, fade_completed_emitted);
-    }
-}
-
-fn complete_fade(
-    tick_interval: &mut Option<tokio::time::Interval>,
-    state: &mut EngineState,
-    fade_completed_emitted: &mut bool,
-) {
-    if *fade_completed_emitted {
+fn complete_fade(execution: &mut FadeExecution, state: &mut EngineState) {
+    if !execution.complete() {
         return;
     }
-    *fade_completed_emitted = true;
-    *tick_interval = None;
     tracing::info!(event = "fade_completed", "Fade completed");
     state.fan_out(FadeEvent::FadeCompleted);
 }
 
-fn handle_readiness_timeout(
-    state: &mut EngineState,
-    tick_interval: &mut Option<tokio::time::Interval>,
-    fade_completed_emitted: &mut bool,
-) {
+fn handle_readiness_timeout(state: &mut EngineState, execution: &mut FadeExecution) {
     let Some(context) = state.timeout_readiness() else {
         return;
     };
-    *tick_interval = None;
-    *fade_completed_emitted = false;
+    execution.abort();
     if context.completion_owned {
         tracing::debug!(
             event = "fade_post_recall_ping_timeout",
@@ -761,14 +808,13 @@ struct ObservedPing {
 struct SnapshotWithPings<T> {
     value: T,
     pings: VecDeque<ObservedPing>,
-    readiness_lagged: bool,
+    continuity: FactContinuity,
 }
 
 struct EventContext<'a> {
     generation: u64,
     state: &'a mut EngineState,
-    tick_interval: &'a mut Option<tokio::time::Interval>,
-    fade_completed_emitted: &'a mut bool,
+    execution: &'a mut FadeExecution,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -777,6 +823,22 @@ enum AppEventEffect {
     Disconnected,
     GenerationChanged,
     StreamClosed,
+}
+
+#[derive(Clone, Copy)]
+enum FactContinuity {
+    Intact,
+    Lagged,
+}
+
+/// The snapshot result cannot be admitted until the retained fact prefix is drained.
+/// The prefix is finite so a busy producer cannot indefinitely starve admission.
+enum SnapshotAcquisition<T> {
+    AwaitingSnapshot,
+    DrainingFacts {
+        result: Result<T, AppCommandError>,
+        remaining: usize,
+    },
 }
 
 async fn await_snapshot_with_facts<T>(
@@ -788,93 +850,94 @@ async fn await_snapshot_with_facts<T>(
 ) -> Result<SnapshotWithPings<T>, AppCommandError> {
     tokio::pin!(snapshot);
     let mut pings = VecDeque::with_capacity(READINESS_PINGS_REQUIRED.into());
-    let mut readiness_lagged = false;
+    let mut continuity = FactContinuity::Intact;
+    let mut acquisition = SnapshotAcquisition::AwaitingSnapshot;
     loop {
-        let readiness_deadline = context.state.readiness_deadline();
-        let readiness_timeout = async move {
-            match readiness_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
+        match acquisition {
+            SnapshotAcquisition::AwaitingSnapshot => {
+                let readiness_deadline = context.state.readiness_deadline();
+                let readiness_timeout = async move {
+                    match readiness_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(readiness_timeout);
+                tokio::select! {
+                    biased;
+                    result = &mut snapshot => {
+                        if matches!(&result, Err(AppCommandError::StaleGeneration)) {
+                            return result.map(|value| SnapshotWithPings { value, pings, continuity });
+                        }
+                        apply_elapsed_readiness_timeout(context);
+                        acquisition = SnapshotAcquisition::DrainingFacts {
+                            result,
+                            remaining: app_events.len(),
+                        };
+                    },
+                    _ = &mut readiness_timeout => {
+                        handle_readiness_timeout(context.state, context.execution);
+                    },
+                    event = app_events.recv() => {
+                        if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                            continuity = FactContinuity::Lagged;
+                        }
+                        let observed_at = Instant::now();
+                        if let Ok(event) = &event {
+                            retain_wait_ping(event, context.generation, observed_at, &mut pings);
+                        }
+                        if let Some(error) = snapshot_wait_cancellation(process_app_event(event, observed_at, context)) {
+                            return Err(error);
+                        }
+                    },
+                }
             }
-        };
-        tokio::pin!(readiness_timeout);
-
-        tokio::select! {
-            biased;
-            result = &mut snapshot => {
-                let result = result;
-                if matches!(&result, Err(AppCommandError::StaleGeneration)) {
+            SnapshotAcquisition::DrainingFacts {
+                result,
+                mut remaining,
+            } => {
+                apply_elapsed_readiness_timeout(context);
+                if remaining == 0 {
                     return result.map(|value| SnapshotWithPings {
                         value,
                         pings,
-                        readiness_lagged,
+                        continuity,
                     });
                 }
-
-                apply_elapsed_readiness_timeout(context);
-                let mut remaining = app_events.len();
-                while remaining > 0 {
-                    apply_elapsed_readiness_timeout(context);
-                    let effect = match app_events.try_recv() {
-                        Ok(event) => {
-                            remaining -= 1;
-                            let observed_at = Instant::now();
-                            retain_wait_ping(&event, context.generation, observed_at, &mut pings);
-                            process_app_event(Ok(event), observed_at, context)
-                        }
-                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(count)) => {
-                            readiness_lagged = true;
-                            let skipped = usize::try_from(count).unwrap_or(usize::MAX).max(1);
-                            remaining = remaining.saturating_sub(skipped);
-                            process_app_event(
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)),
-                                Instant::now(),
-                                context,
-                            )
-                        }
-                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                            AppEventEffect::StreamClosed
-                        }
-                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                            apply_elapsed_readiness_timeout(context);
-                            return result.map(|value| SnapshotWithPings {
-                                value,
-                                pings,
-                                readiness_lagged,
-                            });
-                        }
-                    };
-                    if let Some(error) = snapshot_wait_cancellation(effect) {
-                        return Err(error);
+                let effect = match app_events.try_recv() {
+                    Ok(event) => {
+                        remaining -= 1;
+                        let observed_at = Instant::now();
+                        retain_wait_ping(&event, context.generation, observed_at, &mut pings);
+                        process_app_event(Ok(event), observed_at, context)
                     }
-                }
-                apply_elapsed_readiness_timeout(context);
-                return result.map(|value| SnapshotWithPings {
-                    value,
-                    pings,
-                    readiness_lagged,
-                });
-            },
-            _ = &mut readiness_timeout => {
-                handle_readiness_timeout(
-                    context.state,
-                    context.tick_interval,
-                    context.fade_completed_emitted,
-                );
-            },
-            event = app_events.recv() => {
-                if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
-                    readiness_lagged = true;
-                }
-                let observed_at = Instant::now();
-                if let Ok(event) = &event {
-                    retain_wait_ping(event, context.generation, observed_at, &mut pings);
-                }
-                let effect = process_app_event(event, observed_at, context);
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(count)) => {
+                        continuity = FactContinuity::Lagged;
+                        let skipped = usize::try_from(count).unwrap_or(usize::MAX).max(1);
+                        remaining = remaining.saturating_sub(skipped);
+                        process_app_event(
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(count)),
+                            Instant::now(),
+                            context,
+                        )
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                        AppEventEffect::StreamClosed
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        apply_elapsed_readiness_timeout(context);
+                        return result.map(|value| SnapshotWithPings {
+                            value,
+                            pings,
+                            continuity,
+                        });
+                    }
+                };
                 if let Some(error) = snapshot_wait_cancellation(effect) {
                     return Err(error);
                 }
-            },
+                acquisition = SnapshotAcquisition::DrainingFacts { result, remaining };
+            }
         }
     }
 }
@@ -917,11 +980,7 @@ fn apply_elapsed_readiness_timeout(context: &mut EventContext<'_>) {
         .readiness_deadline()
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
-        handle_readiness_timeout(
-            context.state,
-            context.tick_interval,
-            context.fade_completed_emitted,
-        );
+        handle_readiness_timeout(context.state, context.execution);
     }
 }
 
@@ -966,8 +1025,7 @@ fn process_app_event(
 ) -> AppEventEffect {
     let generation = context.generation;
     let state = &mut *context.state;
-    let tick_interval = &mut *context.tick_interval;
-    let fade_completed_emitted = &mut *context.fade_completed_emitted;
+    let execution = &mut *context.execution;
     match event {
         Ok(AppEvent::Lv1 {
             generation: event_generation,
@@ -997,8 +1055,8 @@ fn process_app_event(
                     parameter: FadeParameter::FaderDb,
                 });
                 if !state.is_active() {
-                    *fade_completed_emitted = false;
-                    complete_fade(tick_interval, state, fade_completed_emitted);
+                    execution.reset();
+                    complete_fade(execution, state);
                 }
                 return AppEventEffect::Continue;
             }
@@ -1012,14 +1070,7 @@ fn process_app_event(
                     pan,
                 },
         }) if event_generation == generation => {
-            handle_pan_family_pan_report(
-                state,
-                group,
-                channel,
-                pan,
-                tick_interval,
-                fade_completed_emitted,
-            );
+            handle_pan_family_pan_report(state, group, channel, pan, execution);
         }
         Ok(AppEvent::Lv1 {
             generation: event_generation,
@@ -1027,8 +1078,7 @@ fn process_app_event(
         }) if event_generation == generation => {
             if state.is_active() || state.is_waiting_for_readiness() {
                 state.cancel_runtime_work(RecallReadinessCancellation::Disconnected);
-                *tick_interval = None;
-                *fade_completed_emitted = false;
+                execution.abort();
                 tracing::warn!(event = "fade_aborted", "Fade aborted");
                 state.fan_out(FadeEvent::FadeAborted);
             }
@@ -1041,8 +1091,7 @@ fn process_app_event(
         )) if event_generation != generation => {
             if state.is_active() || state.is_waiting_for_readiness() {
                 state.cancel_runtime_work(RecallReadinessCancellation::GenerationChanged);
-                *tick_interval = None;
-                *fade_completed_emitted = false;
+                execution.abort();
                 state.fan_out(FadeEvent::FadeAborted);
             }
             return AppEventEffect::GenerationChanged;
@@ -1169,7 +1218,7 @@ async fn handle_recall_scene_fade(
     ensure_recall_deadline(deadline)?;
     let snapshot = snapshot_with_pings.value;
     let observed_pings = snapshot_with_pings.pings;
-    let readiness_lagged = snapshot_with_pings.readiness_lagged;
+    let continuity = snapshot_with_pings.continuity;
     if snapshot.connection != crate::lv1::ConnectionStatus::Connected {
         return Err(AppCommandError::Lv1Unavailable);
     }
@@ -1191,7 +1240,7 @@ async fn handle_recall_scene_fade(
                         now,
                         readiness,
                         observed_pings: &observed_pings,
-                        readiness_lagged,
+                        continuity,
                     },
                 );
                 Ok(RecallSceneFadeAdmission::Immediate(
@@ -1210,7 +1259,7 @@ async fn handle_recall_scene_fade(
             ping_sequence: snapshot.ping_sequence,
             snapshot_at: now,
             observed_pings,
-            readiness_lagged,
+            continuity,
         }));
     }
 
@@ -1265,7 +1314,12 @@ async fn handle_recall_scene_fade(
                         .channels
                         .iter()
                         .find(|ch| ch.group == target.group && ch.channel == target.channel)
-                        .and_then(|ch| live_value_for_snapshot(ch, target));
+                        .and_then(|ch| match target.parameter {
+                            FadeParameter::FaderDb => Some(ch.gain_db),
+                            FadeParameter::Pan => ch.pan,
+                            FadeParameter::Balance => ch.balance,
+                            FadeParameter::Width => ch.width,
+                        });
                     let start_value = if state.is_waiting_for_readiness() {
                         snapshot_start_value.or(active_start_value)
                     } else {
@@ -1273,8 +1327,7 @@ async fn handle_recall_scene_fade(
                     }
                     .unwrap_or(target.target);
 
-                    state.channels.retain(|ch| ch.key != target.key());
-                    state.channels.push(ActiveTarget::new(ActiveTargetInit {
+                    state.install_target(ActiveTarget::new(ActiveTargetInit {
                         scene: config.scene.clone(),
                         key: target.key(),
                         start_value,
@@ -1302,7 +1355,7 @@ async fn handle_recall_scene_fade(
                     now,
                     readiness,
                     observed_pings: &observed_pings,
-                    readiness_lagged,
+                    continuity,
                 },
             );
 
@@ -1342,7 +1395,7 @@ async fn handle_wait_for_recall_readiness(
     ensure_recall_deadline(deadline)?;
     let snapshot = snapshot_with_pings.value;
     let observed_pings = snapshot_with_pings.pings;
-    let readiness_lagged = snapshot_with_pings.readiness_lagged;
+    let continuity = snapshot_with_pings.continuity;
     if snapshot.connection != crate::lv1::ConnectionStatus::Connected {
         return Err(AppCommandError::Lv1Unavailable);
     }
@@ -1359,7 +1412,7 @@ async fn handle_wait_for_recall_readiness(
                     now: Instant::now(),
                     readiness,
                     observed_pings: &observed_pings,
-                    readiness_lagged,
+                    continuity,
                 },
             );
             Ok(())
@@ -1387,7 +1440,7 @@ struct ReadinessBarrierInstall<'a> {
     now: Instant,
     readiness: RecallReadinessRequest,
     observed_pings: &'a VecDeque<ObservedPing>,
-    readiness_lagged: bool,
+    continuity: FactContinuity,
 }
 
 fn start_readiness_barrier(state: &mut EngineState, install: ReadinessBarrierInstall<'_>) {
@@ -1398,7 +1451,7 @@ fn start_readiness_barrier(state: &mut EngineState, install: ReadinessBarrierIns
         now,
         readiness,
         observed_pings,
-        readiness_lagged,
+        continuity,
     } = install;
     let generation = state.generation();
     let readiness_action = if state.is_waiting_for_readiness() {
@@ -1407,14 +1460,13 @@ fn start_readiness_barrier(state: &mut EngineState, install: ReadinessBarrierIns
         "started"
     };
     state.start_or_reset_readiness(
-        generation,
         scene_index,
         scene_name.clone(),
         ping_sequence,
         now,
         readiness,
     );
-    if readiness_lagged {
+    if matches!(continuity, FactContinuity::Lagged) {
         state.mark_readiness_lagged();
     }
     tracing::debug!(
@@ -1430,15 +1482,6 @@ fn start_readiness_barrier(state: &mut EngineState, install: ReadinessBarrierIns
         .filter(|ping| ping.sequence > ping_sequence)
     {
         observe_readiness_ping(state, generation, ping.sequence, ping.observed_at);
-    }
-}
-
-fn live_value_for_snapshot(channel: &crate::lv1::ChannelInfo, target: &FadeTarget) -> Option<f64> {
-    match target.parameter {
-        FadeParameter::FaderDb => Some(channel.gain_db),
-        FadeParameter::Pan => channel.pan,
-        FadeParameter::Balance => channel.balance,
-        FadeParameter::Width => channel.width,
     }
 }
 
@@ -1494,8 +1537,7 @@ fn handle_pan_family_pan_report(
     group: i32,
     channel: i32,
     reported_pan: f64,
-    tick_interval: &mut Option<tokio::time::Interval>,
-    fade_completed_emitted: &mut bool,
+    execution: &mut FadeExecution,
 ) {
     let pan_override = if let Some(pan_target) = state.channels.iter_mut().find(|ch| {
         ch.key.group == group && ch.key.channel == channel && ch.key.parameter == FadeParameter::Pan
@@ -1514,7 +1556,7 @@ fn handle_pan_family_pan_report(
                 reported_pan,
                 expected_pan,
                 threshold = crate::fade::tick::PAN_OVERRIDE_THRESHOLD,
-                confirmation_count = pan_target.override_deviation_count,
+                confirmation_count = pan_target.override_confirmation_count(),
                 required_confirmation_count = crate::fade::tick::PAN_OVERRIDE_CONFIRMATION_COUNT,
                 "Pan override suspect: group {}, channel {}, reported {}, expected {}",
                 group,
@@ -1566,12 +1608,27 @@ fn handle_pan_family_pan_report(
 
     if !state.is_active() {
         // If that was the last automated move, close out the fade cleanly.
-        complete_fade(tick_interval, state, fade_completed_emitted);
+        complete_fade(execution, state);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completion_epoch_reopens_after_reset_or_abort() {
+        let mut execution = super::FadeExecution::Idle;
+        assert!(execution.complete());
+        assert!(!execution.complete());
+        execution.stop_clock();
+        assert!(!execution.complete());
+        execution.write_failed();
+        assert!(!execution.complete());
+        execution.abort();
+        assert!(execution.complete());
+        execution.reset();
+        assert!(execution.complete());
+    }
+
     use super::*;
     use crate::fade::FadeEngineHandle;
     use crate::fade::curve::FadeCurve;
@@ -2372,6 +2429,41 @@ mod tests {
             };
             self.engine.send(command).await.unwrap();
             response
+        }
+
+        async fn begin_fade(
+            &mut self,
+            config: FadeConfig,
+            snapshot: Lv1StateSnapshot,
+        ) -> oneshot::Receiver<Result<(), RecallReadinessError>> {
+            let (reply, accepted) = oneshot::channel();
+            let (completion, ready) = oneshot::channel();
+            self.engine
+                .send(FadeCommand::RecallSceneFade {
+                    config,
+                    same_scene_behavior: SameSceneRecallBehavior::FinishActiveTargets,
+                    readiness: RecallReadinessRequest {
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        completion: Some(completion),
+                    },
+                    reply: Some(reply),
+                })
+                .await
+                .unwrap();
+            self.snapshot_request().await.send(snapshot).unwrap();
+            assert_eq!(accepted.await.unwrap(), Ok(()));
+            ready
+        }
+
+        async fn next_batch(&mut self) -> Vec<Lv1ParameterWrite> {
+            match tokio::time::timeout(Duration::from_secs(1), self.commands.recv())
+                .await
+                .expect("fade should send a write batch")
+                .unwrap()
+            {
+                Lv1Command::WriteBatch(writes) => writes,
+                _ => panic!("expected a write batch"),
+            }
         }
 
         async fn snapshot_request(&mut self) -> oneshot::Sender<Lv1StateSnapshot> {
@@ -3269,6 +3361,92 @@ mod tests {
         assert!(capture.matching("fade_completed", Level::INFO).is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(fixture.commands.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tick_feedback_uses_last_admitted_value_before_and_after_capacity_wait() {
+        let mut fixture = ConnectionFixture::new().await;
+        let ready = fixture
+            .begin_fade(
+                fade_config(
+                    scene(1, "Intro"),
+                    vec![FadeTarget {
+                        group: 0,
+                        channel: 0,
+                        parameter: FadeParameter::FaderDb,
+                        target: -10.0,
+                    }],
+                    1_000,
+                ),
+                connected_snapshot(0, vec![channel_info(0, -40.0, None)]),
+            )
+            .await;
+        fixture.fill_mailbox().await;
+        fixture.release_readiness();
+        assert_eq!(ready.await.unwrap(), Ok(()));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+
+        // While the intermediate proposal waits for capacity, the console still reports the
+        // last admitted value. Committing the proposal early would falsely cancel this target.
+        // Queue feedback before releasing capacity: the admission branch drains already queued
+        // facts before committing, even when its biased select branch wins the wakeup.
+        fixture.bus.publish_lv1(
+            7,
+            Lv1Event::FaderChanged {
+                group: 0,
+                channel: 0,
+                gain_db: -40.0,
+            },
+        );
+        fixture.release_mailbox(false).await;
+        let writes = fixture.next_batch().await;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].parameter, Lv1WriteParameter::FaderDb);
+        let admitted_value = writes[0].value;
+        assert!(admitted_value > -40.0 && admitted_value < -10.0);
+        assert!(
+            (crate::fade::fader_law::db_to_pos(admitted_value)
+                - crate::fade::fader_law::db_to_pos(-40.0))
+            .abs()
+                > crate::fade::tick::OVERRIDE_THRESHOLD_POS,
+            "the admitted echo must distinguish the new expectation from the old one"
+        );
+
+        // Once admitted, its own echo must be accepted. Failing to commit expected_value would
+        // now cancel the target and prevent the final write and ChannelCompleted fact.
+        fixture.bus.publish_lv1(
+            7,
+            Lv1Event::FaderChanged {
+                group: 0,
+                channel: 0,
+                gain_db: admitted_value,
+            },
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let writes = fixture.next_batch().await;
+        assert_eq!(
+            writes,
+            vec![Lv1ParameterWrite {
+                group: 0,
+                channel: 0,
+                parameter: Lv1WriteParameter::FaderDb,
+                value: -10.0,
+            }]
+        );
+        let events = fixture.terminal_events().await;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                FadeEvent::FadeStarted,
+                FadeEvent::ChannelCompleted {
+                    group: 0,
+                    channel: 0,
+                    parameter: FadeParameter::FaderDb,
+                },
+                FadeEvent::FadeCompleted,
+            ]
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4405,67 +4583,130 @@ mod tests {
         ));
     }
 
-    #[tokio::test(start_paused = true, flavor = "current_thread")]
-    async fn repeated_scene_recall_finishes_all_parameter_families_at_exact_targets() {
-        let targets = [
-            (FadeParameter::FaderDb, -10.0, Lv1WriteParameter::FaderDb),
-            (FadeParameter::Pan, 12.0, Lv1WriteParameter::Pan),
-            (FadeParameter::Balance, -11.0, Lv1WriteParameter::Balance),
-            (FadeParameter::Width, 0.75, Lv1WriteParameter::Width),
-        ];
-        let (event_bus, engine, mut write_rx) = spawn_runtime_for_ping_gate_test(vec![
-            connected_snapshot(40, vec![channel_info(1, -20.0, Some(0.0))]),
-            connected_snapshot(42, vec![channel_info(1, -20.0, Some(0.0))]),
-        ])
-        .await;
-        let repeated_scene_a = fade_config(
-            scene(17, "Verse"),
-            targets
-                .iter()
-                .map(|(parameter, target, _)| FadeTarget {
-                    group: 0,
-                    channel: 1,
-                    parameter: *parameter,
-                    target: *target,
-                })
-                .collect(),
-            1_000,
-        );
-
-        start_fade(&engine, repeated_scene_a.clone())
-            .await
-            .expect("initial Scene A recall should validate");
-        publish_ping(&event_bus, 7, 41);
-        publish_ping(&event_bus, 7, 42);
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(250)).await;
-        tokio::task::yield_now().await;
-        while write_rx.try_recv().is_ok() {}
-
-        start_fade(&engine, repeated_scene_a)
-            .await
-            .expect("repeated Scene A recall should validate");
-        publish_ping(&event_bus, 7, 43);
-        publish_ping(&event_bus, 7, 44);
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(200)).await;
-        tokio::task::yield_now().await;
-
-        let writes = next_write_batch(&mut write_rx).await;
-        for (parameter, target, write_parameter) in targets {
-            assert!(
-                writes.contains(&Lv1ParameterWrite {
-                    group: 0,
-                    channel: 1,
-                    parameter: write_parameter,
-                    value: target,
-                }),
-                "{parameter:?} should finish at its exact target"
+    #[tokio::test(start_paused = true)]
+    async fn timed_and_requested_completion_send_exact_parameter_targets() {
+        for (finish_early, tiny_delta) in [(false, true), (true, true), (true, false)] {
+            let targets = [
+                (
+                    FadeParameter::FaderDb,
+                    -19.99,
+                    -10.0,
+                    Lv1WriteParameter::FaderDb,
+                ),
+                (FadeParameter::Pan, 0.1, 12.0, Lv1WriteParameter::Pan),
+                (
+                    FadeParameter::Balance,
+                    -0.1,
+                    -11.0,
+                    Lv1WriteParameter::Balance,
+                ),
+                (FadeParameter::Width, 1.001, 0.75, Lv1WriteParameter::Width),
+            ]
+            .map(|(parameter, tiny, large, write_parameter)| {
+                (
+                    parameter,
+                    if tiny_delta { tiny } else { large },
+                    write_parameter,
+                )
+            });
+            let mut channel = channel_info(1, -20.0, Some(0.0));
+            channel.balance = Some(0.0);
+            channel.width = Some(1.0);
+            let mut fixture = ConnectionFixture::new().await;
+            let config = fade_config(
+                scene(17, "Verse"),
+                targets
+                    .iter()
+                    .map(|(parameter, target, _)| FadeTarget {
+                        group: 0,
+                        channel: 1,
+                        parameter: *parameter,
+                        target: *target,
+                    })
+                    .collect(),
+                1_000,
             );
+            let ready = fixture
+                .begin_fade(config.clone(), connected_snapshot(0, vec![channel.clone()]))
+                .await;
+            fixture.release_readiness();
+            assert_eq!(ready.await.unwrap(), Ok(()));
+            let started_at = Instant::now();
+            tokio::time::advance(Duration::from_millis(200)).await;
+            tokio::task::yield_now().await;
+            if tiny_delta {
+                assert!(
+                    fixture.commands.try_recv().is_err(),
+                    "tiny intermediate deltas must be suppressed"
+                );
+            } else {
+                let intermediate = fixture.next_batch().await;
+                assert_eq!(intermediate.len(), targets.len());
+                assert!(
+                    intermediate
+                        .iter()
+                        .zip(targets)
+                        .all(
+                            |(write, (_, target, parameter))| write.parameter == parameter
+                                && write.value != target
+                        )
+                );
+            }
+
+            if finish_early {
+                let ready = fixture
+                    .begin_fade(config, connected_snapshot(2, vec![channel]))
+                    .await;
+                publish_ping(&fixture.bus, 7, 3);
+                publish_ping(&fixture.bus, 7, 4);
+                assert_eq!(ready.await.unwrap(), Ok(()));
+                tokio::time::advance(Duration::from_millis(40)).await;
+            } else {
+                tokio::time::advance(Duration::from_millis(800)).await;
+            }
+            let writes = fixture.next_batch().await;
+            if finish_early {
+                assert!(
+                    started_at.elapsed() < Duration::from_millis(1_000),
+                    "a repeated recall must finish before the original duration expires"
+                );
+            }
+            assert_eq!(
+                writes,
+                targets
+                    .iter()
+                    .map(|(_, target, parameter)| Lv1ParameterWrite {
+                        group: 0,
+                        channel: 1,
+                        parameter: *parameter,
+                        value: *target,
+                    })
+                    .collect::<Vec<_>>(),
+                "finish_early={finish_early}, tiny_delta={tiny_delta} must send exact targets"
+            );
+            let events = fixture.terminal_events().await;
+            let completed = events
+                .iter()
+                .filter_map(|event| match event {
+                    FadeEvent::ChannelCompleted {
+                        group,
+                        channel,
+                        parameter,
+                    } => Some((*group, *channel, *parameter)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                completed,
+                targets.map(|(parameter, _, _)| (0, 1, parameter))
+            );
+            assert!(matches!(events.last(), Some(FadeEvent::FadeCompleted)));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                FadeEvent::ChannelOverride { .. }
+                    | FadeEvent::ChannelCancelled { .. }
+                    | FadeEvent::FadeAborted
+            )));
         }
     }
 

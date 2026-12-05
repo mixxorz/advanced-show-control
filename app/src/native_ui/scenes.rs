@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,6 +12,7 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
+use super::state::{DeferredCommit, ProjectedEdit};
 use crate::native_ui::CommandDispatcher;
 use crate::native_ui::button::bordered_button;
 use crate::native_ui::clipped_overlay::vertical_scrollbar_overlay;
@@ -38,6 +38,52 @@ struct PendingOverwrite {
     target_name: String,
 }
 
+#[derive(Default)]
+enum OverwriteConfirmation {
+    #[default]
+    Closed,
+    Awaiting {
+        request: PendingOverwrite,
+        return_focus: Option<FocusHandle>,
+    },
+    RestoringFocus(Option<FocusHandle>),
+}
+
+impl OverwriteConfirmation {
+    fn request(&self) -> Option<&PendingOverwrite> {
+        match self {
+            Self::Awaiting { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    fn take_request(&mut self) -> Option<PendingOverwrite> {
+        if !matches!(self, Self::Awaiting { .. }) {
+            return None;
+        }
+        match std::mem::take(self) {
+            Self::Awaiting {
+                request,
+                return_focus,
+            } => {
+                *self = Self::RestoringFocus(return_focus);
+                Some(request)
+            }
+            _ => unreachable!("phase checked above"),
+        }
+    }
+
+    fn finish_focus(&mut self) -> Option<FocusHandle> {
+        match std::mem::take(self) {
+            Self::RestoringFocus(focus) => focus,
+            state => {
+                *self = state;
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SceneRowState {
     current: bool,
@@ -53,12 +99,11 @@ pub struct ScenesView {
     dispatcher: CommandDispatcher,
     duration_input: Entity<InputState>,
     duration_identity: Option<(Uuid, u64)>,
-    duration_edit_revision: u64,
-    pending_duration_command: Option<(u64, Uuid, u64)>,
+    duration_edit: DeferredCommit,
+    duration_command: ProjectedEdit<(Uuid, u64)>,
     selected_link_target: Option<i32>,
-    pending_overwrite: Option<PendingOverwrite>,
+    overwrite: OverwriteConfirmation,
     overwrite_focus: FocusHandle,
-    overwrite_return_focus: Option<FocusHandle>,
     _duration_subscription: Subscription,
 }
 
@@ -80,9 +125,9 @@ impl ScenesView {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.commit_duration(window, cx),
                 InputEvent::Blur => {
-                    let revision = this.duration_edit_revision;
+                    let revision = this.duration_edit.schedule();
                     cx.on_next_frame(window, move |this, window, cx| {
-                        if this.duration_edit_revision == revision {
+                        if this.duration_edit.take_scheduled(revision) {
                             this.commit_duration(window, cx);
                         }
                     });
@@ -99,22 +144,21 @@ impl ScenesView {
             dispatcher,
             duration_input,
             duration_identity,
-            duration_edit_revision: 0,
-            pending_duration_command: None,
+            duration_edit: DeferredCommit::default(),
+            duration_command: ProjectedEdit::default(),
             selected_link_target,
-            pending_overwrite: None,
+            overwrite: OverwriteConfirmation::Closed,
             overwrite_focus: cx.focus_handle(),
-            overwrite_return_focus: None,
             _duration_subscription: subscription,
         }
     }
 
     pub fn modal_open(&self) -> bool {
-        self.pending_overwrite.is_some()
+        self.overwrite.request().is_some()
     }
 
     pub fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.pending_overwrite.take().is_none() {
+        if self.overwrite.take_request().is_none() {
             return false;
         }
         self.restore_overwrite_focus(window, cx);
@@ -123,7 +167,7 @@ impl ScenesView {
     }
 
     fn restore_overwrite_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.overwrite_return_focus.take() {
+        if let Some(focus) = self.overwrite.finish_focus() {
             focus.focus(window, cx);
         } else {
             window.blur(cx);
@@ -141,15 +185,15 @@ impl ScenesView {
             selected_scene(&snapshot).map(|scene| (scene.internal_scene_id, scene.duration_ms));
         let next_scene_id = next_duration_identity.map(|(id, _)| id);
         let preserve_pending_draft = preserve_pending_duration_draft(
-            self.pending_duration_command
-                .map(|(_, scene_id, target)| (scene_id, target)),
+            self.duration_command.value().copied(),
             next_duration_identity,
         );
         if self
-            .pending_duration_command
-            .is_some_and(|(_, scene_id, target)| next_duration_identity == Some((scene_id, target)))
+            .duration_command
+            .value()
+            .is_some_and(|&(scene_id, target)| next_duration_identity == Some((scene_id, target)))
         {
-            self.pending_duration_command = None;
+            self.duration_command.clear();
         }
         if next_duration_identity != self.duration_identity {
             if !preserve_pending_draft {
@@ -162,7 +206,7 @@ impl ScenesView {
         }
 
         if previous_scene_id != next_scene_id {
-            self.pending_duration_command = None;
+            self.duration_command.clear();
         }
         if previous_scene_id != next_scene_id
             || !snapshot
@@ -172,35 +216,23 @@ impl ScenesView {
         {
             self.selected_link_target = default_link_target(&snapshot);
         }
-        let overwrite_was_open = self.pending_overwrite.is_some();
-        self.pending_overwrite = self.pending_overwrite.take().filter(|pending| {
-            selected_scene(&snapshot)
+        let invalid_overwrite = self.overwrite.request().is_some_and(|pending| {
+            !selected_scene(&snapshot)
                 .is_some_and(|scene| scene.internal_scene_id == pending.source_id)
-                && snapshot.scenes.iter().any(|scene| {
+                || !snapshot.scenes.iter().any(|scene| {
                     scene.index == pending.target_index && scene.name == pending.target_name
                 })
         });
-        if overwrite_was_open && self.pending_overwrite.is_none() {
+        if invalid_overwrite {
+            self.overwrite.take_request();
             self.restore_overwrite_focus(window, cx);
         }
         self.snapshot = snapshot;
         cx.notify();
     }
 
-    fn dispatch(
-        &self,
-        command: impl FnOnce(
-            crate::application::ApplicationCommandContext,
-        )
-            -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-        + Send
-        + 'static,
-    ) {
-        self.dispatcher.dispatch_persisted_edit(command);
-    }
-
     fn commit_duration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.duration_edit_revision = self.duration_edit_revision.wrapping_add(1);
+        self.duration_edit.cancel();
         let Some(scene) = selected_scene(&self.snapshot) else {
             return;
         };
@@ -212,15 +244,17 @@ impl ScenesView {
             return;
         };
         let pending_target = self
-            .pending_duration_command
-            .filter(|(_, pending_scene, _)| *pending_scene == scene_id)
-            .map(|(_, _, target)| target);
+            .duration_command
+            .value()
+            .filter(|(pending_scene, _)| *pending_scene == scene_id)
+            .map(|(_, target)| *target);
         if !duration_update_requires_dispatch(duration_ms, projected, pending_target) {
             self.reset_duration(duration_ms, window, cx);
             return;
         }
         let command_id = self.dispatch_duration(scene_id, duration_ms);
-        self.pending_duration_command = Some((command_id, scene_id, duration_ms));
+        self.duration_command
+            .submit(command_id, (scene_id, duration_ms));
         self.reset_duration(duration_ms, window, cx);
     }
 
@@ -241,16 +275,11 @@ impl ScenesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((pending_id, scene_id, _)) = self.pending_duration_command else {
+        let Some(&(scene_id, _)) = self.duration_command.value() else {
             return;
         };
-        if pending_id != command_id {
-            return;
-        }
-        if failed {
-            self.pending_duration_command = None;
-        }
-        if failed
+        let discarded = self.duration_command.complete(command_id, failed);
+        if discarded
             && let Some(scene) = selected_scene(&self.snapshot)
             && scene.internal_scene_id == scene_id
         {
@@ -265,7 +294,7 @@ impl ScenesView {
     }
 
     fn discard_duration_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.duration_edit_revision = self.duration_edit_revision.wrapping_add(1);
+        self.duration_edit.cancel();
         if let Some(scene) = selected_scene(&self.snapshot) {
             self.reset_duration(scene.duration_ms, window, cx);
         }
@@ -420,7 +449,7 @@ impl ScenesView {
                 editor.child(self.render_link_controls(scene, cx))
             })
             .child(self.render_scope(scene, cx))
-            .when_some(self.pending_overwrite.as_ref(), |editor, pending| {
+            .when_some(self.overwrite.request(), |editor, pending| {
                 editor.child(self.render_overwrite(pending, cx))
             })
     }
@@ -447,11 +476,10 @@ impl ScenesView {
                         unlinked,
                         cx,
                         move |this| {
-                            this.dispatch(move |commands| {
-                                Box::pin(async move {
+                            this.dispatcher
+                                .dispatch_persisted_edit(move |commands| async move {
                                     commands.store_scene_config(scene_id).await.map(|_| ())
-                                })
-                            });
+                                });
                         },
                     ))
                     .child(action_button(
@@ -471,11 +499,10 @@ impl ScenesView {
                         unlinked || !clipboard,
                         cx,
                         move |this| {
-                            this.dispatch(move |commands| {
-                                Box::pin(async move {
+                            this.dispatcher
+                                .dispatch_persisted_edit(move |commands| async move {
                                     commands.paste_scene_settings(scene_id).await.map(|_| ())
-                                })
-                            });
+                                });
                         },
                     )),
             )
@@ -499,7 +526,7 @@ impl ScenesView {
                             this.step_duration_control(1, window, cx)
                         }),
                         cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                            if this.pending_overwrite.is_none()
+                            if this.overwrite.request().is_none()
                                 && super::keyboard::normalized_physical_key(&event.keystroke)
                                     == "Escape"
                             {
@@ -524,14 +551,15 @@ impl ScenesView {
         let projected = scene.duration_ms;
         let draft = self.duration_input.read(cx).value().to_string();
         let next = stepped_duration(&draft, projected, direction);
-        self.duration_edit_revision = self.duration_edit_revision.wrapping_add(1);
+        self.duration_edit.cancel();
         let pending_target = self
-            .pending_duration_command
-            .filter(|(_, pending_scene, _)| *pending_scene == scene_id)
-            .map(|(_, _, target)| target);
+            .duration_command
+            .value()
+            .filter(|(pending_scene, _)| *pending_scene == scene_id)
+            .map(|(_, target)| *target);
         if duration_update_requires_dispatch(next, projected, pending_target) {
             let command_id = self.dispatch_duration(scene_id, next);
-            self.pending_duration_command = Some((command_id, scene_id, next));
+            self.duration_command.submit(command_id, (scene_id, next));
         }
         self.reset_duration(next, window, cx);
     }
@@ -595,11 +623,11 @@ impl ScenesView {
                             .danger()
                             .small()
                             .on_click(cx.listener(move |this, _, _, _| {
-                                this.dispatch(move |commands| {
-                                    Box::pin(async move {
+                                this.dispatcher.dispatch_persisted_edit(
+                                    move |commands| async move {
                                         commands.delete_scene_config(scene_id).await.map(|_| ())
-                                    })
-                                });
+                                    },
+                                );
                             })),
                     ),
             )
@@ -625,12 +653,14 @@ impl ScenesView {
             .iter()
             .any(|config| config.scene_index == Some(target_index))
         {
-            self.overwrite_return_focus = window.focused(cx);
-            self.pending_overwrite = Some(PendingOverwrite {
-                source_id,
-                target_index,
-                target_name: target.name.clone(),
-            });
+            self.overwrite = OverwriteConfirmation::Awaiting {
+                request: PendingOverwrite {
+                    source_id,
+                    target_index,
+                    target_name: target.name.clone(),
+                },
+                return_focus: window.focused(cx),
+            };
             self.overwrite_focus.focus(window, cx);
             cx.notify();
             return;
@@ -639,14 +669,13 @@ impl ScenesView {
     }
 
     fn dispatch_link(&self, source_id: Uuid, target_index: i32, overwrite: bool) {
-        self.dispatch(move |commands| {
-            Box::pin(async move {
+        self.dispatcher
+            .dispatch_persisted_edit(move |commands| async move {
                 commands
                     .link_scene_config(source_id, target_index, overwrite)
                     .await
                     .map(|_| ())
-            })
-        });
+            });
     }
 
     /// @cc [owner:mixxorz,label:accessibility] overwrite-modal-focus
@@ -718,7 +747,7 @@ impl ScenesView {
                                 bordered_button("cancel-overwrite")
                                     .label("CANCEL")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pending_overwrite = None;
+                                        this.overwrite.take_request();
                                         this.restore_overwrite_focus(window, cx);
                                         cx.notify();
                                     })),
@@ -736,7 +765,7 @@ impl ScenesView {
     }
 
     fn confirm_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_overwrite.take() else {
+        let Some(pending) = self.overwrite.take_request() else {
             return;
         };
         let exact_target_exists =
@@ -777,11 +806,7 @@ impl ScenesView {
             .iter()
             .map(|channel| (channel.group, channel.channel))
             .collect();
-        let all_scoped = scene
-            .channel_configs
-            .iter()
-            .all(|channel| scoped.contains(&(channel.group, channel.channel)));
-        let none_scoped = scoped.is_empty();
+        let (all_scoped, none_scoped) = aggregate_scope(&scene.channel_configs, &scoped);
         let groups = grouped_channels(&scene.channel_configs);
         let faders = scene.scope_toggles.faders;
         let pan = scene.scope_toggles.pan;
@@ -818,61 +843,61 @@ impl ScenesView {
                                 faders,
                                 cx,
                                 move |this| {
-                                    this.dispatch(move |commands| {
-                                        Box::pin(async move {
+                                    this.dispatcher.dispatch_persisted_edit(
+                                        move |commands| async move {
                                             commands
                                                 .set_scene_scope_faders_enabled(scene_id, !faders)
                                                 .await
                                                 .map(|_| ())
-                                        })
-                                    });
+                                        },
+                                    );
                                 },
                             ))
                             .child(scope_toggle("scope-pan", "Pan", pan, cx, move |this| {
-                                this.dispatch(move |commands| {
-                                    Box::pin(async move {
+                                this.dispatcher.dispatch_persisted_edit(
+                                    move |commands| async move {
                                         commands
                                             .set_scene_scope_pan_enabled(scene_id, !pan)
                                             .await
                                             .map(|_| ())
-                                    })
-                                });
+                                    },
+                                );
                             })),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(bulk_scope_button(
+                            .child(scope_toggle(
                                 "scope-all",
                                 "All",
                                 all_scoped,
                                 cx,
                                 move |this| {
-                                    this.dispatch(move |commands| {
-                                        Box::pin(async move {
+                                    this.dispatcher.dispatch_persisted_edit(
+                                        move |commands| async move {
                                             commands
                                                 .set_all_channels_scoped(scene_id, true)
                                                 .await
                                                 .map(|_| ())
-                                        })
-                                    });
+                                        },
+                                    );
                                 },
                             ))
-                            .child(bulk_scope_button(
+                            .child(scope_toggle(
                                 "scope-none",
                                 "None",
                                 none_scoped,
                                 cx,
                                 move |this| {
-                                    this.dispatch(move |commands| {
-                                        Box::pin(async move {
+                                    this.dispatcher.dispatch_persisted_edit(
+                                        move |commands| async move {
                                             commands
                                                 .set_all_channels_scoped(scene_id, false)
                                                 .await
                                                 .map(|_| ())
-                                        })
-                                    });
+                                        },
+                                    );
                                 },
                             )),
                     ),
@@ -909,8 +934,8 @@ impl ScenesView {
                                     .when(active, |button| button.primary())
                                     .selected(active)
                                     .on_click(cx.listener(move |this, _, _, _| {
-                                        this.dispatch(move |commands| {
-                                            Box::pin(async move {
+                                        this.dispatcher.dispatch_persisted_edit(
+                                            move |commands| async move {
                                                 commands
                                                     .set_channel_scoped(
                                                         scene_id,
@@ -920,8 +945,8 @@ impl ScenesView {
                                                     )
                                                     .await
                                                     .map(|_| ())
-                                            })
-                                        });
+                                            },
+                                        );
                                     }))
                                 }),
                             ))
@@ -975,34 +1000,24 @@ fn scope_toggle(
         .on_click(cx.listener(move |this, _, _, _| handler(this)))
 }
 
-fn bulk_scope_button(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    cx: &mut Context<ScenesView>,
-    handler: impl Fn(&ScenesView) + 'static,
-) -> Button {
-    scope_toggle(id, label, active, cx, handler)
-}
-
 fn selected_scene(snapshot: &AppViewState) -> Option<&SceneConfig> {
-    let selected = snapshot.selected_scene_internal_id.as_deref()?;
+    let selected = snapshot.selected_scene_internal_id?;
     snapshot
         .scene_configs
         .iter()
-        .find(|scene| scene.internal_scene_id.to_string() == selected)
+        .find(|scene| scene.internal_scene_id == selected)
 }
 
 fn cued_scene_id(snapshot: &AppViewState) -> Option<Uuid> {
-    let active_list_id = snapshot.active_cue_list_id.as_deref()?;
-    let cued_entry_id = snapshot.cued_cue_entry_id.as_deref()?;
+    let active_list_id = snapshot.active_cue_list_id?;
+    let cued_entry_id = snapshot.cued_cue_entry_id?;
     snapshot
         .cue_lists
         .iter()
-        .find(|list| list.id.to_string() == active_list_id)?
+        .find(|list| list.id == active_list_id)?
         .entries
         .iter()
-        .find(|entry| entry.id.to_string() == cued_entry_id)
+        .find(|entry| entry.id == cued_entry_id)
         .map(|entry| entry.scene_internal_id)
 }
 
@@ -1081,15 +1096,6 @@ fn normalize_duration(draft: &str) -> Option<u64> {
     Some((seconds.clamp(0.1, 120.0) * 1000.0).round() as u64)
 }
 
-fn step_duration(duration_ms: u64, direction: i64) -> u64 {
-    let next = (duration_ms as i128 + direction as i128 * 1000).max(0) as f64 / 1000.0;
-    if next == 0.0 {
-        0
-    } else {
-        (next.clamp(0.1, 120.0) * 1000.0).round() as u64
-    }
-}
-
 fn preserve_pending_duration_draft(
     pending: Option<(Uuid, u64)>,
     projected: Option<(Uuid, u64)>,
@@ -1109,7 +1115,13 @@ fn duration_update_requires_dispatch(
 }
 
 fn stepped_duration(draft: &str, projected: u64, direction: i64) -> u64 {
-    step_duration(normalize_duration(draft).unwrap_or(projected), direction)
+    let duration_ms = normalize_duration(draft).unwrap_or(projected);
+    let next = (duration_ms as i128 + direction as i128 * 1000).max(0) as f64 / 1000.0;
+    if next == 0.0 {
+        0
+    } else {
+        (next.clamp(0.1, 120.0) * 1000.0).round() as u64
+    }
 }
 
 fn format_duration(duration_ms: u64) -> String {
@@ -1126,6 +1138,15 @@ fn channel_group(group: i32) -> &'static str {
         3 | 4 | 5 | 7 | 8 => "Masters",
         _ => "Unknown",
     }
+}
+
+fn aggregate_scope(channels: &[ChannelConfig], scoped: &BTreeSet<(i32, i32)>) -> (bool, bool) {
+    (
+        channels
+            .iter()
+            .all(|channel| scoped.contains(&(channel.group, channel.channel))),
+        scoped.is_empty(),
+    )
 }
 
 fn grouped_channels(channels: &[ChannelConfig]) -> Vec<(&'static str, Vec<&ChannelConfig>)> {
@@ -1189,7 +1210,7 @@ fn channel_tooltip(channel: &ChannelConfig, snapshot: &AppViewState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenes::{ChannelRef, SceneScopeToggles};
+    use crate::scenes::SceneScopeToggles;
 
     fn scene(id: Uuid, index: Option<i32>, name: &str) -> SceneConfig {
         SceneConfig {
@@ -1328,54 +1349,19 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_scope_ignores_duplicate_and_extraneous_pairs() {
-        let configs = [
-            ChannelConfig {
-                group: 0,
-                channel: 0,
-                fader_db: None,
-                pan: None,
-                balance: None,
-                width: None,
-                pan_mode: None,
-            },
-            ChannelConfig {
-                group: 0,
-                channel: 1,
-                fader_db: None,
-                pan: None,
-                balance: None,
-                width: None,
-                pan_mode: None,
-            },
-        ];
-        let scoped = [
-            ChannelRef {
-                group: 0,
-                channel: 0,
-            },
-            ChannelRef {
-                group: 0,
-                channel: 0,
-            },
-            ChannelRef {
-                group: 0,
-                channel: 1,
-            },
-            ChannelRef {
-                group: 9,
-                channel: 9,
-            },
-        ];
-        let pairs: BTreeSet<_> = scoped
-            .iter()
-            .map(|item| (item.group, item.channel))
-            .collect();
-        assert!(
-            configs
-                .iter()
-                .all(|config| pairs.contains(&(config.group, config.channel)))
-        );
-        assert!(!pairs.is_empty());
+    fn aggregate_scope_distinguishes_all_partial_and_none_with_duplicate_and_extraneous_pairs() {
+        let configs = [channel_config(0, 0), channel_config(0, 1)];
+        for (pairs, expected) in [
+            (vec![(0, 0), (0, 0), (0, 1), (9, 9)], (true, false)),
+            (vec![(0, 0), (0, 0), (9, 9)], (false, false)),
+            (vec![(9, 9)], (false, false)),
+            (vec![], (false, true)),
+        ] {
+            assert_eq!(
+                aggregate_scope(&configs, &pairs.into_iter().collect()),
+                expected
+            );
+        }
+        assert_eq!(aggregate_scope(&[], &BTreeSet::new()), (true, true));
     }
 }

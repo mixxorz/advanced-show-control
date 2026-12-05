@@ -28,6 +28,12 @@ use super::{CommandDispatcher, MainTab};
 
 type OpenConnection = dyn Fn(&mut Window, &mut gpui_kit::App);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionMenuVisibility {
+    Closed,
+    Open,
+}
+
 pub struct AppShell {
     active_tab: MainTab,
     snapshot: AppViewState,
@@ -38,7 +44,7 @@ pub struct AppShell {
     logs: Entity<LogsView>,
     go_submissions: Rc<RefCell<GoSubmissionGuard>>,
     action_context: FocusHandle,
-    session_menu_open: bool,
+    session_menu: SessionMenuVisibility,
     open_connection: Box<OpenConnection>,
 }
 
@@ -77,7 +83,7 @@ impl AppShell {
             logs,
             go_submissions,
             action_context,
-            session_menu_open: false,
+            session_menu: SessionMenuVisibility::Closed,
             open_connection: Box::new(open_connection),
         }
     }
@@ -87,7 +93,7 @@ impl AppShell {
     }
 
     pub fn session_menu_open(&self) -> bool {
-        self.session_menu_open
+        self.session_menu == SessionMenuVisibility::Open
     }
 
     pub fn modal_open(&self, cx: &gpui_kit::App) -> bool {
@@ -116,21 +122,19 @@ impl AppShell {
         };
         if resolve_next_scene(&self.snapshot, pending_go_count).is_none()
             || !self.go_submissions.borrow().can_submit()
+            || self.dispatcher.session_transition_pending()
             || self.modal_open(cx)
-            || self.session_menu_open
+            || self.session_menu == SessionMenuVisibility::Open
             || self.shortcut_capture_active(cx)
         {
             return false;
         }
 
         self.action_context.focus(window, cx);
-        let command_id = self
-            .dispatcher
-            .dispatch_cued_cue_recall(self.snapshot.session_revision);
+        let command_id = self.dispatcher.dispatch_cued_cue_recall();
         self.go_submissions.borrow_mut().start(
             command_id,
             self.snapshot.state_version,
-            self.snapshot.session_revision,
             next_entry_id,
         );
         self.cue_lists.update(cx, |cues, cx| cues.go_submitted(cx));
@@ -182,7 +186,7 @@ impl AppShell {
         BaseButton::new(format!("tab-{label}"))
             .accessibility_label(format!("{label} tab"))
             .selected(active)
-            .disabled(self.modal_open(cx) || self.session_menu_open)
+            .disabled(self.modal_open(cx) || self.session_menu == SessionMenuVisibility::Open)
             .px_5()
             .py_4()
             .border_b_2()
@@ -231,7 +235,7 @@ impl Render for AppShell {
         );
         let lockout = self.snapshot.lockout;
         let trigger_disabled = self.modal_open(cx) || self.shortcut_capture_active(cx);
-        let actions_blocked = trigger_disabled || self.session_menu_open;
+        let actions_blocked = trigger_disabled || self.session_menu == SessionMenuVisibility::Open;
         let lockout_dispatcher = self.dispatcher.clone();
 
         div()
@@ -257,7 +261,11 @@ impl Render for AppShell {
                                 let entity = cx.entity();
                                 move |open, _, cx| {
                                     entity.update(cx, |shell, cx| {
-                                        shell.session_menu_open = *open;
+                                        shell.session_menu = if *open {
+                                            SessionMenuVisibility::Open
+                                        } else {
+                                            SessionMenuVisibility::Closed
+                                        };
                                         cx.notify();
                                     });
                                 }
@@ -343,7 +351,8 @@ impl Render for AppShell {
 }
 
 /// @cc [owner:mixxorz,label:safety;product] go-submission-guard
-/// GO MUST be disabled without a resolvable cued scene or when eight GO commands are unsettled, but
+/// GO MUST be disabled during a pending session action, without a resolvable cued scene, or when
+/// eight GO commands are unsettled, but
 /// MUST remain available below that capacity while earlier GO recalls are unsettled. Pointer
 /// multi-click sequences MUST dispatch only their first click so an accidental double-click cannot
 /// enqueue a duplicate recall.
@@ -368,8 +377,9 @@ fn bottom_status(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEleme
     };
     let can_go = cued.is_some()
         && shell.go_submissions.borrow().can_submit()
+        && !shell.dispatcher.session_transition_pending()
         && !shell.modal_open(cx)
-        && !shell.session_menu_open
+        && shell.session_menu != SessionMenuVisibility::Open
         && !shell.shortcut_capture_active(cx);
     let entity = cx.entity();
 
@@ -444,15 +454,12 @@ pub(super) fn resolve_next_entry_id(
     snapshot: &AppViewState,
     pending_go_count: usize,
 ) -> Option<uuid::Uuid> {
-    let active_list_id = snapshot.active_cue_list_id.as_deref()?;
-    let projected_next_entry_id = snapshot
-        .cued_cue_entry_id
-        .as_deref()
-        .and_then(|id| uuid::Uuid::parse_str(id).ok());
+    let active_list_id = snapshot.active_cue_list_id?;
+    let projected_next_entry_id = snapshot.cued_cue_entry_id;
     let list = snapshot
         .cue_lists
         .iter()
-        .find(|list| list.id.to_string() == active_list_id)?;
+        .find(|list| list.id == active_list_id)?;
     displayed_next_cue_entry_id(&list.entries, projected_next_entry_id, pending_go_count)
 }
 
@@ -460,12 +467,12 @@ pub(super) fn resolve_next_scene(
     snapshot: &AppViewState,
     pending_go_count: usize,
 ) -> Option<&crate::scenes::SceneConfig> {
-    let active_list_id = snapshot.active_cue_list_id.as_deref()?;
+    let active_list_id = snapshot.active_cue_list_id?;
     let next_entry_id = resolve_next_entry_id(snapshot, pending_go_count)?;
     let list = snapshot
         .cue_lists
         .iter()
-        .find(|list| list.id.to_string() == active_list_id)?;
+        .find(|list| list.id == active_list_id)?;
     let entry = list
         .entries
         .iter()
@@ -559,17 +566,30 @@ mod tests {
 
         for command_id in 1..=GO_SUBMISSION_CAPACITY as u64 {
             assert!(guard.can_submit());
-            guard.start(command_id, 0, 0, Uuid::from_u128(command_id as u128));
+            guard.start(command_id, 0, Uuid::from_u128(command_id as u128));
         }
         assert!(!guard.can_submit());
 
         let snapshot = AppViewState::default();
-        assert!(guard.finish(1, None, &snapshot));
-        assert!(guard.can_submit());
-        guard.start(9, 0, 0, Uuid::from_u128(9));
-        assert!(!guard.can_submit());
-        assert!(!guard.finish(1, None, &snapshot));
         assert!(!guard.finish(99, None, &snapshot));
+        assert!(!guard.can_submit());
+        assert!(guard.finish(1, Some(Uuid::from_u128(1)), &snapshot));
+        assert!(guard.can_submit());
+        guard.start(9, 0, Uuid::from_u128(9));
+        assert!(!guard.finish(1, Some(Uuid::from_u128(1)), &snapshot));
+        assert!(!guard.can_submit());
+        let advanced = AppViewState {
+            state_version: 1,
+            current_cue_entry_id: Some(Uuid::from_u128(8)),
+            ..Default::default()
+        };
+        assert!(guard.observe_snapshot(&advanced));
+        assert!(
+            !guard.can_submit(),
+            "projection does not release command capacity"
+        );
+        assert!(guard.finish(9, None, &advanced));
+        assert!(guard.can_submit());
     }
 
     #[test]
@@ -603,8 +623,8 @@ mod tests {
                     },
                 ],
             }],
-            active_cue_list_id: Some(list_id.to_string()),
-            cued_cue_entry_id: Some(first_entry_id.to_string()),
+            active_cue_list_id: Some(list_id),
+            cued_cue_entry_id: Some(first_entry_id),
             scene_configs: vec![
                 scene(first_scene_id, "First"),
                 scene(second_scene_id, "Second"),
@@ -621,6 +641,52 @@ mod tests {
             Some("Second")
         );
         assert!(resolve_next_scene(&snapshot, 2).is_none());
+    }
+
+    #[test]
+    fn next_scene_requires_the_active_entry_to_resolve_to_a_scene_config() {
+        let list_id = Uuid::new_v4();
+        let entry_id = Uuid::new_v4();
+        let scene_id = Uuid::new_v4();
+        let mut view = AppViewState {
+            active_cue_list_id: Some(list_id),
+            cued_cue_entry_id: Some(entry_id),
+            cue_lists: vec![CueList {
+                id: list_id,
+                name: "Main".to_string(),
+                entries: vec![CueEntry {
+                    id: entry_id,
+                    scene_internal_id: scene_id,
+                }],
+            }],
+            ..Default::default()
+        };
+        assert!(resolve_next_scene(&view, 0).is_none());
+
+        view.scene_configs.push(SceneConfig {
+            internal_scene_id: scene_id,
+            scene_index: Some(1),
+            scene_name: "Intro".to_string(),
+            duration_ms: 1_000,
+            channel_configs: Vec::new(),
+            scoped_channels: Vec::new(),
+            scope_toggles: Default::default(),
+        });
+        assert_eq!(
+            resolve_next_scene(&view, 0).map(|scene| scene.internal_scene_id),
+            Some(scene_id)
+        );
+
+        for (active_list_id, cued_entry_id) in [
+            (None, Some(entry_id)),
+            (Some(Uuid::new_v4()), Some(entry_id)),
+            (Some(list_id), None),
+            (Some(list_id), Some(Uuid::new_v4())),
+        ] {
+            view.active_cue_list_id = active_list_id;
+            view.cued_cue_entry_id = cued_entry_id;
+            assert!(resolve_next_scene(&view, 0).is_none());
+        }
     }
 
     #[test]

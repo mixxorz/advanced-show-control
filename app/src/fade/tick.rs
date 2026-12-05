@@ -8,17 +8,55 @@ use crate::fade::types::{FadeParameter, FadeSceneIdentity, FadeTargetKey};
 pub const TICK_HZ: u64 = 25;
 /// Minimum fader position change (0.0–1.0) required to send a SetGain command.
 pub const MIN_SEND_DELTA_POS: f64 = 0.002;
-/// Minimum pan change (±100) required to send a SetPan command.
+/// Minimum pan change (±100) required to include a pan write in a batch.
 pub const MIN_SEND_DELTA_PAN: f64 = 0.9;
-/// Minimum balance change (±100) required to send a SetBalance command.
+/// Minimum balance change (±100) required to include a balance write in a batch.
 pub const MIN_SEND_DELTA_BALANCE: f64 = 0.9;
-/// Minimum width change required to send a SetWidth command.
+/// Minimum width change required to include a width write in a batch.
 pub const MIN_SEND_DELTA_WIDTH: f64 = 0.028;
 /// Fader position deviation (0.0–1.0) required to declare a manual override.
 /// ~2% of full travel — equivalent to a few dB near unity, much more at extremes.
 pub const OVERRIDE_THRESHOLD_POS: f64 = 0.02;
 pub const PAN_OVERRIDE_THRESHOLD: f64 = 1.8;
 pub const PAN_OVERRIDE_CONFIRMATION_COUNT: u8 = 2;
+
+#[derive(Debug, Clone, Copy)]
+enum OverrideEvidence {
+    Tracking,
+    OneDeviation,
+    Confirmed,
+}
+
+impl OverrideEvidence {
+    fn count(self) -> u8 {
+        match self {
+            Self::Tracking => 0,
+            Self::OneDeviation => 1,
+            Self::Confirmed => PAN_OVERRIDE_CONFIRMATION_COUNT,
+        }
+    }
+
+    fn observe(&mut self, deviated: bool) -> bool {
+        *self = match (*self, deviated) {
+            (_, false) => Self::Tracking,
+            (Self::Tracking, true) => Self::OneDeviation,
+            (Self::OneDeviation | Self::Confirmed, true) => Self::Confirmed,
+        };
+        matches!(self, Self::Confirmed)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InterpolationClock {
+    Running,
+    Paused { since: Instant },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FinishIntent {
+    AtDuration,
+    OnNextTick,
+}
 
 pub(crate) struct ActiveTarget {
     pub(crate) scene: FadeSceneIdentity,
@@ -27,12 +65,12 @@ pub(crate) struct ActiveTarget {
     pub(crate) target_value: f64,
     /// Last value sent — for override detection and min-delta suppression.
     pub(crate) expected_value: f64,
-    pub(crate) override_deviation_count: u8,
+    override_evidence: OverrideEvidence,
     pub(crate) curve: FadeCurve,
     pub(crate) duration: Duration,
     pub(crate) started_at: Instant,
-    paused_since: Option<Instant>,
-    finish_requested: bool,
+    clock: InterpolationClock,
+    finish: FinishIntent,
 }
 
 pub(crate) struct ActiveTargetInit {
@@ -53,46 +91,39 @@ impl ActiveTarget {
             start_value: init.start_value,
             target_value: init.target_value,
             expected_value: init.start_value,
-            override_deviation_count: 0,
+            override_evidence: OverrideEvidence::Tracking,
             curve: init.curve,
             duration: init.duration,
             started_at: init.started_at,
-            paused_since: None,
-            finish_requested: false,
+            clock: InterpolationClock::Running,
+            finish: FinishIntent::AtDuration,
         }
     }
 
+    pub(super) fn override_confirmation_count(&self) -> u8 {
+        self.override_evidence.count()
+    }
+
     pub(super) fn pause(&mut self, now: Instant) {
-        if self.paused_since.is_none() {
-            self.paused_since = Some(now);
+        if matches!(self.clock, InterpolationClock::Running) {
+            self.clock = InterpolationClock::Paused { since: now };
         }
     }
 
     pub(super) fn resume(&mut self, now: Instant) {
-        if let Some(paused_since) = self.paused_since.take() {
-            self.started_at += now.duration_since(paused_since);
+        if let InterpolationClock::Paused { since } = self.clock {
+            self.started_at += now.duration_since(since);
+            self.clock = InterpolationClock::Running;
         }
     }
 
     pub(crate) fn finish_on_next_tick(&mut self) {
-        self.finish_requested = true;
+        self.finish = FinishIntent::OnNextTick;
     }
 
     #[cfg(test)]
     pub(super) fn is_paused(&self) -> bool {
-        self.paused_since.is_some()
-    }
-
-    fn is_fader(&self) -> bool {
-        self.key.parameter == FadeParameter::FaderDb
-    }
-
-    fn override_threshold(&self) -> Option<f64> {
-        match self.key.parameter {
-            FadeParameter::FaderDb => Some(OVERRIDE_THRESHOLD_POS),
-            FadeParameter::Pan => Some(PAN_OVERRIDE_THRESHOLD),
-            FadeParameter::Balance | FadeParameter::Width => None,
-        }
+        matches!(self.clock, InterpolationClock::Paused { .. })
     }
 
     /// @cc [owner:mixxorz,label:product] parameter-interpolation
@@ -106,7 +137,7 @@ impl ActiveTarget {
 
         let elapsed = now.duration_since(self.started_at).as_secs_f64();
         let t = elapsed / self.duration.as_secs_f64();
-        if self.is_fader() {
+        if self.key.parameter == FadeParameter::FaderDb {
             interpolate(self.start_value, self.target_value, t, self.curve)
         } else {
             let t = t.clamp(0.0, 1.0);
@@ -116,7 +147,8 @@ impl ActiveTarget {
 
     /// Returns true if the fade has completed (t >= 1.0).
     pub(crate) fn is_done(&self, now: Instant) -> bool {
-        self.finish_requested || now.duration_since(self.started_at) >= self.duration
+        matches!(self.finish, FinishIntent::OnNextTick)
+            || now.duration_since(self.started_at) >= self.duration
     }
 
     /// @cc [owner:mixxorz,label:safety;product] override-thresholds
@@ -124,14 +156,16 @@ impl ActiveTarget {
     /// space, Pan MUST compare native values, and Balance and Width MUST never independently declare
     /// an override.
     pub(crate) fn is_override(&self, reported_value: f64) -> bool {
-        if self.is_fader() {
-            let reported_pos = db_to_pos(reported_value);
-            let expected_pos = db_to_pos(self.expected_value);
-            (reported_pos - expected_pos).abs() >= OVERRIDE_THRESHOLD_POS
-        } else if let Some(threshold) = self.override_threshold() {
-            (reported_value - self.expected_value).abs() >= threshold
-        } else {
-            false
+        match self.key.parameter {
+            FadeParameter::FaderDb => {
+                let reported_pos = db_to_pos(reported_value);
+                let expected_pos = db_to_pos(self.expected_value);
+                (reported_pos - expected_pos).abs() >= OVERRIDE_THRESHOLD_POS
+            }
+            FadeParameter::Pan => {
+                (reported_value - self.expected_value).abs() >= PAN_OVERRIDE_THRESHOLD
+            }
+            FadeParameter::Balance | FadeParameter::Width => false,
         }
     }
 
@@ -143,20 +177,8 @@ impl ActiveTarget {
             return self.is_override(reported_value);
         }
 
-        if self.is_override(reported_value) {
-            self.override_deviation_count = self.override_deviation_count.saturating_add(1);
-            self.override_deviation_count >= PAN_OVERRIDE_CONFIRMATION_COUNT
-        } else {
-            self.override_deviation_count = 0;
-            false
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_send(&mut self, now: Instant) -> Option<f64> {
-        let new_value = self.proposed_send(now)?;
-        self.expected_value = new_value;
-        Some(new_value)
+        let deviated = self.is_override(reported_value);
+        self.override_evidence.observe(deviated)
     }
 
     /// @cc [owner:mixxorz,label:product;safety] parameter-send-proposal
@@ -184,15 +206,6 @@ impl ActiveTarget {
             FadeParameter::Width => MIN_SEND_DELTA_WIDTH,
         };
         (new_value - self.expected_value).abs() >= delta_threshold
-    }
-
-    /// @cc [owner:mixxorz,label:product;safety] exact-final-value
-    /// `exact_final_send` MUST bypass minimum-delta suppression, return the configured target
-    /// exactly, and update the expected value used by feedback comparison to that same target.
-    #[cfg(test)]
-    pub(crate) fn exact_final_send(&mut self) -> f64 {
-        self.expected_value = self.target_value;
-        self.target_value
     }
 }
 
@@ -222,6 +235,21 @@ mod tests {
             duration: Duration::from_millis(duration_ms),
             started_at: Instant::now(),
         })
+    }
+
+    #[test]
+    fn finishing_survives_repeated_pause_and_resume() {
+        let mut target = make_channel(-20.0, -10.0, 4_000);
+        let started = target.started_at;
+        target.pause(started + Duration::from_millis(100));
+        target.pause(started + Duration::from_millis(200));
+        target.finish_on_next_tick();
+        target.resume(started + Duration::from_millis(600));
+        assert_eq!(target.started_at, started + Duration::from_millis(500));
+        assert!(!target.is_paused());
+        assert!(target.is_done(started + Duration::from_millis(600)));
+        target.resume(started + Duration::from_millis(700));
+        assert_eq!(target.started_at, started + Duration::from_millis(500));
     }
 
     #[test]
@@ -293,7 +321,7 @@ mod tests {
         target.finish_on_next_tick();
 
         assert!(target.is_done(Instant::now()));
-        assert_eq!(target.exact_final_send(), -10.0);
+        assert_eq!(target.proposed_send(target.started_at), Some(-10.0));
         assert_eq!(target.scene, owner);
         assert_eq!(target.key, key);
     }
@@ -308,7 +336,10 @@ mod tests {
         target.resume(now + Duration::from_secs(2));
 
         assert!(target.is_done(now + Duration::from_secs(2)));
-        assert_eq!(target.exact_final_send(), -10.0);
+        assert_eq!(
+            target.proposed_send(now + Duration::from_secs(2)),
+            Some(-10.0)
+        );
     }
 
     #[test]
@@ -346,37 +377,69 @@ mod tests {
     }
 
     #[test]
-    fn next_send_returns_none_when_below_min_delta() {
-        let mut ch = make_channel(-20.0, -10.0, 4000);
-        // At t=0, value is -20.0 = expected_db, delta is 0 — no send
-        let now = ch.started_at;
-        assert!(ch.next_send(now).is_none());
+    fn proposed_send_compares_faders_in_position_space_without_committing() {
+        use crate::fade::fader_law::pos_to_db;
+
+        for start_db in [-100.0, -20.0] {
+            for direction in [-1.0, 1.0] {
+                for (delta, should_send) in [(0.0019, false), (0.0021, true)] {
+                    let target_db = pos_to_db(db_to_pos(start_db) + direction * delta);
+                    let target = make_channel(start_db, target_db, 4_000);
+                    assert_eq!(target.proposed_send(target.started_at), None);
+                    for elapsed_ms in [4_000, 5_000] {
+                        assert_eq!(
+                            target.proposed_send(
+                                target.started_at + Duration::from_millis(elapsed_ms)
+                            ),
+                            should_send.then_some(target_db),
+                            "start={start_db}, direction={direction}, position delta={delta}"
+                        );
+                        assert_eq!(target.expected_value, start_db);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn next_send_returns_some_when_above_min_delta() {
-        let mut ch = make_channel(-20.0, -10.0, 4000);
-        // At t=1.0 (end), value is -10.0; position delta from -20→-10 is well above MIN_SEND_DELTA_POS
-        let end = ch.started_at + Duration::from_millis(4000);
-        let result = ch.next_send(end);
-        assert!(result.is_some());
-        assert!((result.unwrap() - -10.0).abs() < 1e-10);
+    fn proposed_send_uses_each_pan_family_native_threshold_without_committing() {
+        for (parameter, below, boundary, above) in [
+            (FadeParameter::Pan, 0.899, 0.9, 0.901),
+            (FadeParameter::Balance, 0.899, 0.9, 0.901),
+            (FadeParameter::Width, 0.0279, 0.028, 0.0281),
+        ] {
+            for direction in [-1.0, 1.0] {
+                for (delta, should_send) in [(below, false), (boundary, true), (above, true)] {
+                    let mut target = make_pan_family_target(parameter);
+                    target.target_value = direction * delta;
+                    assert_eq!(target.proposed_send(target.started_at), None);
+                    assert_eq!(
+                        target.proposed_send(target.started_at + target.duration),
+                        should_send.then_some(target.target_value),
+                        "{parameter:?}, direction={direction}, native delta={delta}"
+                    );
+                    assert_eq!(target.expected_value, 0.0);
+                }
+            }
+        }
     }
 
     #[test]
-    fn next_send_updates_expected_db() {
-        let mut ch = make_channel(-20.0, -10.0, 4000);
-        let end = ch.started_at + Duration::from_millis(4000);
-        ch.next_send(end);
-        assert!((ch.expected_value - -10.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn next_send_at_done_returns_exact_target() {
-        let mut ch = make_channel(-20.0, -10.0, 4000);
-        let end = ch.started_at + Duration::from_millis(5000);
-        let result = ch.next_send(end).unwrap();
-        assert!((result - -10.0).abs() < 1e-10);
+    fn proposed_send_returns_intermediate_values_without_committing() {
+        for (parameter, start, target, midpoint) in [
+            (FadeParameter::FaderDb, -20.0, -10.0, -15.0),
+            (FadeParameter::Pan, 0.0, 10.0, 5.0),
+            (FadeParameter::Balance, 0.0, 10.0, 5.0),
+            (FadeParameter::Width, 0.0, 1.0, 0.5),
+        ] {
+            let mut active = make_channel(start, target, 4_000);
+            active.key.parameter = parameter;
+            let proposed = active
+                .proposed_send(active.started_at + Duration::from_millis(2_000))
+                .expect("intermediate change should exceed the parameter threshold");
+            assert!((proposed - midpoint).abs() < 1e-10, "{parameter:?}");
+            assert_eq!(active.expected_value, start);
+        }
     }
 
     fn make_pan_family_target(parameter: FadeParameter) -> ActiveTarget {
@@ -396,24 +459,15 @@ mod tests {
     }
 
     #[test]
-    fn next_send_pan_respects_minimum_send_delta() {
-        let mut target = make_pan_family_target(FadeParameter::Pan);
-        assert!(target.next_send(target.started_at).is_none());
-
-        let later = target.started_at + Duration::from_millis(400);
-        assert!(target.next_send(later).is_some());
-    }
-
-    #[test]
     fn pan_override_requires_two_consecutive_out_of_threshold_reports() {
         let mut target = make_pan_family_target(FadeParameter::Pan);
 
         assert!(!target.record_override_report(2.0));
-        assert_eq!(target.override_deviation_count, 1);
+        assert_eq!(target.override_confirmation_count(), 1);
 
         assert!(target.record_override_report(2.0));
         assert_eq!(
-            target.override_deviation_count,
+            target.override_confirmation_count(),
             PAN_OVERRIDE_CONFIRMATION_COUNT
         );
     }
@@ -423,13 +477,13 @@ mod tests {
         let mut target = make_pan_family_target(FadeParameter::Pan);
 
         assert!(!target.record_override_report(2.0));
-        assert_eq!(target.override_deviation_count, 1);
+        assert_eq!(target.override_confirmation_count(), 1);
 
         assert!(!target.record_override_report(1.0));
-        assert_eq!(target.override_deviation_count, 0);
+        assert_eq!(target.override_confirmation_count(), 0);
 
         assert!(!target.record_override_report(2.0));
-        assert_eq!(target.override_deviation_count, 1);
+        assert_eq!(target.override_confirmation_count(), 1);
     }
 
     #[test]
@@ -442,25 +496,7 @@ mod tests {
         let reported_db = pos_to_db(over_pos);
 
         assert!(target.record_override_report(reported_db));
-        assert_eq!(target.override_deviation_count, 0);
-    }
-
-    #[test]
-    fn next_send_balance_respects_minimum_send_delta() {
-        let mut target = make_pan_family_target(FadeParameter::Balance);
-        assert!(target.next_send(target.started_at).is_none());
-
-        let later = target.started_at + Duration::from_millis(400);
-        assert!(target.next_send(later).is_some());
-    }
-
-    #[test]
-    fn next_send_width_respects_minimum_send_delta() {
-        let mut target = make_pan_family_target(FadeParameter::Width);
-        assert!(target.next_send(target.started_at).is_none());
-
-        let later = target.started_at + Duration::from_millis(200);
-        assert!(target.next_send(later).is_some());
+        assert_eq!(target.override_confirmation_count(), 0);
     }
 
     #[test]

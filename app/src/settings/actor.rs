@@ -7,7 +7,7 @@ use crate::runtime::events::{AppEvent, AppEventBus};
 use super::SettingsHandle;
 use super::commands::{SettingsCommand, SettingsCommandResult};
 use super::events::SettingsEvent;
-use super::state::SettingsState;
+use super::state::{SettingsPreparation, SettingsState};
 use super::{AppSettings, KeyboardShortcut, TimeDisplayFormat};
 
 pub struct SettingsActorTask {
@@ -136,8 +136,10 @@ async fn handle_command(
                     .map_err(|error| format!("Settings preparation task failed: {error}"))
                     .and_then(|result| result);
             let result = match staged {
-                Ok(Some(staged)) => state.publish_staged(staged).map(|()| true),
-                Ok(None) => Ok(false),
+                Ok(SettingsPreparation::Staged(staged)) => {
+                    state.publish_staged(*staged).map(|()| true)
+                }
+                Ok(SettingsPreparation::Unchanged) => Ok(false),
                 Err(error) => Err(error),
             };
             let result = match result {
@@ -197,15 +199,15 @@ async fn handle_command(
             .and_then(|result| result);
 
             let result = match staged {
-                Ok(Some(staged)) => {
+                Ok(SettingsPreparation::Staged(staged)) => {
                     // Keep only the atomic rename and in-memory update inside the generation fence;
                     // serialization, temporary-file writes, and sync completed before acquiring it.
                     runtime_generation
-                        .if_current(expected_generation, || state.publish_staged(staged))
+                        .if_current(expected_generation, || state.publish_staged(*staged))
                         .await
                         .unwrap_or(Ok(()))
                 }
-                Ok(None) => Ok(()),
+                Ok(SettingsPreparation::Unchanged) => Ok(()),
                 Err(error) => Err(error),
             };
             let _ = reply.send(result);
@@ -221,7 +223,10 @@ fn log_settings_updated(settings: &AppSettings) {
         event = "settings_updated",
         auto_load_last_show_file = settings.auto_load_last_show_file,
         auto_save_sessions = settings.auto_save_sessions,
-        time_display = time_display_label(&settings.time_display),
+        time_display = match settings.time_display {
+            TimeDisplayFormat::TwelveHour => "twelve_hour",
+            TimeDisplayFormat::TwentyFourHour => "twenty_four_hour",
+        },
         fader_override_sensitivity = settings.fader_override_sensitivity,
         enable_extensive_diagnostics = settings.enable_extensive_diagnostics,
         same_scene_recall_enabled = settings.same_scene_recall_enabled,
@@ -231,13 +236,6 @@ fn log_settings_updated(settings: &AppSettings) {
         cue_shortcut = %shortcut_label(&settings.keyboard_shortcuts.cue),
         "Settings updated"
     );
-}
-
-fn time_display_label(value: &TimeDisplayFormat) -> &'static str {
-    match value {
-        TimeDisplayFormat::TwelveHour => "twelve_hour",
-        TimeDisplayFormat::TwentyFourHour => "twenty_four_hour",
-    }
 }
 
 fn shortcut_label(shortcut: &KeyboardShortcut) -> String {
