@@ -1,7 +1,7 @@
 use super::{ReleaseSource, UpdateInstallPlan, release_route};
 use std::sync::Arc;
 use velopack::sources::{GithubSource, HttpSource};
-use velopack::{UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions};
+use velopack::{NetworkError, UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions};
 
 pub(super) enum BackendError {
     Unavailable(String),
@@ -63,7 +63,7 @@ impl Backend for VelopackBackend {
             match manager
                 .check_for_updates()
                 .map_err(|error| BackendError::InstalledFailure {
-                    reason: format!("Could not check for updates: {error}"),
+                    reason: update_check_error(&route.source, &error),
                     current: current.clone(),
                 })? {
                 UpdateCheck::UpdateAvailable(info) => Some(Arc::new(VelopackCandidate {
@@ -85,6 +85,20 @@ impl Backend for VelopackBackend {
         Ok(Checked { current, candidate })
     }
 }
+fn update_check_error(source: &ReleaseSource, error: &velopack::Error) -> String {
+    if *source == ReleaseSource::StableHttp
+        && let velopack::Error::Network(network) = error
+        && matches!(
+            network.as_ref(),
+            NetworkError::Http(ureq::Error::StatusCode(404))
+        )
+    {
+        return "The latest stable release has no update feed for this platform. Automatic updates will be available once a stable release with an update feed is published.".into();
+    }
+
+    format!("Could not check for updates: {error}")
+}
+
 impl Candidate for VelopackCandidate {
     fn version(&self) -> String {
         self.info.TargetFullRelease.Version.clone()
@@ -103,5 +117,29 @@ impl Candidate for VelopackCandidate {
                     .map_err(|error| format!("Could not launch the update installer: {error}"))
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_stable_feed_explains_why_updates_are_unavailable() {
+        let error = velopack::Error::from(ureq::Error::StatusCode(404));
+
+        assert!(
+            update_check_error(&ReleaseSource::StableHttp, &error)
+                .starts_with("The latest stable release has no update feed for this platform.")
+        );
+    }
+
+    #[test]
+    fn nightly_not_found_and_other_stable_http_errors_keep_their_diagnostics() {
+        let not_found = velopack::Error::from(ureq::Error::StatusCode(404));
+        let unavailable = velopack::Error::from(ureq::Error::StatusCode(503));
+
+        assert!(update_check_error(&ReleaseSource::NightlyGithub, &not_found).contains("404"));
+        assert!(update_check_error(&ReleaseSource::StableHttp, &unavailable).contains("503"));
     }
 }
