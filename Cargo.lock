@@ -114,6 +114,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ureq",
  "uuid",
  "velopack",
  "windows-sys 0.61.2",

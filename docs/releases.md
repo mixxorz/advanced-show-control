@@ -37,7 +37,10 @@ stable release behind frequent nightlies. Nightly checks use the GitHub source w
 included and an explicit platform-nightly channel.
 
 GitHub release publication is the update distribution step. No separate update server or embedded
-GitHub token is required. An older release without Velopack feeds cannot supply updates.
+GitHub token is required. An older release without Velopack feeds cannot supply updates. If the
+latest stable release returns 404 for the platform feed, ASC explains that the feed is missing.
+Stable does not fall back to nightly. To enable stable updates, publish a newer stable release with
+both platform feeds and the packages they reference.
 
 ## Application behavior
 

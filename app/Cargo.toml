@@ -39,6 +39,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tracing = { version = "0.1.44", features = ["attributes"] }
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+ureq = { version = "3.4", default-features = false }
 uuid = { version = "1.8", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
