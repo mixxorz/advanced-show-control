@@ -136,6 +136,7 @@ impl Session {
         replace_scenes(
             &self.scenes,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: configs,
                 selected_scene_internal_id: None,
             },
@@ -457,6 +458,7 @@ async fn projected_facts_and_generation_changes_cannot_mutate_the_owned_cue_docu
         generation: 0,
         event: crate::scenes::ScenesEvent::StateChanged {
             state: crate::scenes::ScenesProjectionState {
+                vocals: Default::default(),
                 scene_configs: vec![],
                 selected_scene_internal_id: None,
                 scene_settings_clipboard_available: false,
@@ -903,4 +905,123 @@ async fn canceled_session_replacement_cannot_commit_after_generation_gate_releas
     drop(gate);
     assert!(response.await.unwrap().is_err());
     assert_eq!(session.snapshot().await, original);
+}
+
+#[tokio::test]
+async fn vocals_only_push_changes_stored_targets_and_manual_store_wins() {
+    use crate::scenes::{ChannelConfig, VocalEdit};
+    use crate::show::ShowCommand;
+    let id = Uuid::from_u128(601);
+    let mut song = scene(id);
+    song.scene_index = Some(0);
+    song.channel_configs.push(ChannelConfig {
+        group: 0,
+        channel: 3,
+        fader_db: Some(-14.),
+        pan: Some(0.2),
+        balance: None,
+        width: None,
+        pan_mode: None,
+    });
+    let mut session = Session::with_scenes(vec![song.clone()]).await;
+    let edit = |edit| async {
+        let (reply, response) = oneshot::channel();
+        session
+            .scenes
+            .send(ScenesCommand::EditVocals {
+                edit,
+                reply: Some(reply),
+            })
+            .await
+            .unwrap();
+        response.await.unwrap()
+    };
+    for change in [
+        VocalEdit::Add(3),
+        VocalEdit::Singer(3, "Alex".into()),
+        VocalEdit::Lead(id, Some(3)),
+        VocalEdit::LeadDb(-2.5),
+    ] {
+        assert!(edit(change).await.unwrap().changed);
+    }
+    let (reply, response) = oneshot::channel();
+    session
+        ._show
+        .send(ShowCommand::CurrentSessionState { reply })
+        .await
+        .unwrap();
+    assert!(response.await.unwrap().show_file_dirty);
+    let before = session.snapshot().await.scenes;
+    assert_eq!(before.scene_configs, [song]);
+    let plan = before.vocals.plan(&before.scene_configs);
+    assert!(edit(VocalEdit::Push(plan.clone())).await.unwrap().changed);
+    let mut expected = before;
+    expected.scene_configs[0].channel_configs[0].fader_db = Some(-2.5);
+    assert_eq!(session.snapshot().await.scenes, expected);
+    assert!(
+        !edit(VocalEdit::Push(
+            expected.vocals.plan(&expected.scene_configs)
+        ))
+        .await
+        .unwrap()
+        .changed
+    );
+
+    let mut live = session.lv1_snapshot.borrow().clone();
+    live.channels.push(crate::lv1::ChannelInfo {
+        group: 0,
+        channel: 3,
+        name: "Unrelated name".into(),
+        gain_db: -9.,
+        muted: false,
+        pan: None,
+        balance: None,
+        width: None,
+        pan_mode: None,
+    });
+    session.lv1_snapshot.send_replace(live);
+    let (reply, response) = oneshot::channel();
+    session
+        .scenes
+        .send(ScenesCommand::StoreSceneConfigFromCurrentLv1 {
+            internal_scene_id: id,
+            reply: Some(reply),
+        })
+        .await
+        .unwrap();
+    assert!(response.await.unwrap().unwrap().changed);
+    expected.scene_configs[0].channel_configs[0].fader_db = Some(-9.);
+    assert!(edit(VocalEdit::Push(plan)).await.is_err());
+    assert_eq!(session.snapshot().await.scenes, expected);
+
+    let path = std::env::temp_dir().join(format!("vocals-{}.ascs", Uuid::new_v4()));
+    let (reply, response) = oneshot::channel();
+    session
+        ._show
+        .send(ShowCommand::SaveShowFileAs {
+            path: path.clone(),
+            reply: Some(reply),
+        })
+        .await
+        .unwrap();
+    response.await.unwrap().unwrap();
+    session.install(Vec::new()).await;
+    assert_eq!(session.snapshot().await.scenes, SceneDocument::empty());
+
+    let (reply, response) = oneshot::channel();
+    session
+        ._show
+        .send(ShowCommand::LoadShowFileFromPath {
+            path: path.clone(),
+            reply: Some(reply),
+        })
+        .await
+        .unwrap();
+    response.await.unwrap().unwrap();
+    std::fs::remove_file(path).unwrap();
+    let loaded = session.snapshot().await.scenes;
+    assert_eq!(loaded.vocals, expected.vocals);
+    assert_eq!(loaded.scene_configs, expected.scene_configs);
+    assert!(session.recalls.try_recv().is_err());
+    assert!(session.fade_commands.try_recv().is_err());
 }

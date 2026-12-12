@@ -37,6 +37,10 @@ pub enum ScenesCommand {
         initial_scene_list: Option<Vec<crate::lv1::SceneListEntry>>,
         reply: oneshot::Sender<Result<(), AppCommandError>>,
     },
+    EditVocals {
+        edit: super::VocalEdit,
+        reply: Option<oneshot::Sender<Result<ScenesCommandResult, String>>>,
+    },
     SetSceneDuration {
         internal_scene_id: Uuid,
         duration_ms: u64,

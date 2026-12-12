@@ -270,6 +270,17 @@ impl ApplicationCommandContext {
         .map_err(map_app_command_error)
     }
 
+    pub async fn edit_vocals(
+        &self,
+        edit: crate::scenes::VocalEdit,
+    ) -> Result<ScenesCommandResult, String> {
+        self.send_scene_mutation(|reply| ScenesCommand::EditVocals {
+            edit,
+            reply: Some(reply),
+        })
+        .await
+    }
+
     pub async fn set_scene_duration_ms(
         &self,
         internal_scene_id: Uuid,
