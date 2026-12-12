@@ -15,6 +15,8 @@ pub const SHOW_FILE_SCHEMA_VERSION: u32 = 2;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShowFile {
+    #[serde(default)]
+    pub vocals: crate::scenes::VocalSetup,
     pub schema_version: u32,
     pub app_version: String,
     pub saved_at: String,
@@ -71,6 +73,7 @@ pub fn export_show_file(
     saved_at: String,
 ) -> ShowFile {
     ShowFile {
+        vocals: snapshot.vocals,
         schema_version: SHOW_FILE_SCHEMA_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         saved_at,
@@ -139,7 +142,9 @@ pub fn import_show_file(
         })
         .collect::<Vec<_>>();
     let selected_scene_internal_id = scene_configs.first().map(|config| config.internal_scene_id);
+    file.vocals.validate()?;
     let snapshot = SceneDocument {
+        vocals: file.vocals.clone(),
         scene_configs,
         selected_scene_internal_id,
     };
@@ -166,6 +171,7 @@ mod tests {
     fn export_show_file_contains_current_configs() {
         let internal_scene_id = uuid::Uuid::from_u128(0x11111111111141118111111111111111);
         let snapshot = SceneDocument {
+            vocals: Default::default(),
             selected_scene_internal_id: None,
             scene_configs: vec![SceneConfig {
                 internal_scene_id,
@@ -250,6 +256,7 @@ mod tests {
         let intro_internal_scene_id = uuid::Uuid::from_u128(0x22222222222242228222222222222222);
         let missing_internal_scene_id = uuid::Uuid::from_u128(0x33333333333343338333333333333333);
         let mut file = ShowFile {
+            vocals: Default::default(),
             schema_version: SHOW_FILE_SCHEMA_VERSION,
             app_version: "0.1.0".to_string(),
             saved_at: "123".to_string(),
@@ -303,6 +310,7 @@ mod tests {
     fn import_show_file_preserves_blank_scene_config_identity() {
         let scene_id = uuid::Uuid::from_u128(0x11111111111141118111111111111111);
         let mut file = ShowFile {
+            vocals: Default::default(),
             schema_version: SHOW_FILE_SCHEMA_VERSION,
             app_version: "test".to_string(),
             saved_at: "123".to_string(),
@@ -346,6 +354,7 @@ mod tests {
     #[test]
     fn import_legacy_show_file_generates_internal_scene_ids() {
         let mut file = ShowFile {
+            vocals: Default::default(),
             schema_version: SHOW_FILE_SCHEMA_VERSION,
             app_version: "0.1.0".to_string(),
             saved_at: "123".to_string(),
@@ -394,6 +403,7 @@ mod tests {
         let cue_entry_id = uuid::Uuid::from_u128(0x88888888888848888888888888888888);
         let scene_id = uuid::Uuid::from_u128(0x99999999999949998999999999999999);
         let scene_document = SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![],
             selected_scene_internal_id: None,
         };

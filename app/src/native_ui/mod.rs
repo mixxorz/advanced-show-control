@@ -22,6 +22,7 @@ mod state;
 pub mod theme;
 #[cfg(feature = "debug-tools")]
 pub mod visual;
+mod vocals;
 
 pub use app::AppRoot;
 pub use dispatcher::{CommandDispatcher, UiEvent, ui_event_channel};
