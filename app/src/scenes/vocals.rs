@@ -50,11 +50,29 @@ struct SongTargets {
     index: i32,
     name: String,
     levels: Vec<f64>,
+    warning: Option<VocalRecallWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VocalRecallWarning {
+    FadersOff,
+    OutOfScope(Vec<i32>),
 }
 
 impl VocalPlan {
     pub fn includes(&self, id: Uuid) -> bool {
         self.targets.contains_key(&id)
+    }
+
+    pub fn recall_warning(&self, id: Uuid) -> Option<&VocalRecallWarning> {
+        self.targets.get(&id)?.warning.as_ref()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.targets
+            .values()
+            .filter(|song| song.warning.is_some())
+            .count()
     }
 
     pub fn song_count(&self) -> usize {
@@ -103,12 +121,29 @@ impl VocalSetup {
                 })
                 .collect::<Option<Vec<_>>>();
             if let Some(levels) = levels {
+                let warning = if scene.scope_toggles.faders {
+                    let excluded: Vec<_> = self
+                        .singers
+                        .keys()
+                        .copied()
+                        .filter(|&ch| {
+                            !scene
+                                .scoped_channels
+                                .iter()
+                                .any(|c| c.group == 0 && c.channel == ch)
+                        })
+                        .collect();
+                    (!excluded.is_empty()).then_some(VocalRecallWarning::OutOfScope(excluded))
+                } else {
+                    Some(VocalRecallWarning::FadersOff)
+                };
                 targets.insert(
                     id,
                     SongTargets {
                         index,
                         name: scene.scene_name.clone(),
                         levels,
+                        warning,
                     },
                 );
             }
@@ -227,6 +262,43 @@ mod tests {
                 pan: true,
             },
         }
+    }
+
+    #[test]
+    fn review_flags_inaudible_targets_and_expires_when_scope_changes() {
+        let mut songs = [song(1), song(2), song(3)];
+        let full = ChannelRef {
+            group: 0,
+            channel: 1,
+        };
+        songs[1].scope_toggles.faders = true;
+        songs[1].scoped_channels.push(ChannelRef {
+            group: 1,
+            channel: 1,
+        });
+        songs[2].scope_toggles.faders = true;
+        songs[2].scoped_channels.push(full.clone());
+        let mut setup = VocalSetup {
+            singers: [(1, "Sam".into()), (2, "Max".into())].into(),
+            leads: songs.iter().map(|s| (s.internal_scene_id, 1)).collect(),
+            ..Default::default()
+        };
+        let plan = setup.plan(&songs);
+        assert_eq!(plan.song_count(), 3);
+        assert_eq!(plan.warning_count(), 2);
+        assert_eq!(
+            plan.recall_warning(songs[0].internal_scene_id),
+            Some(&VocalRecallWarning::FadersOff)
+        );
+        assert_eq!(
+            plan.recall_warning(songs[1].internal_scene_id),
+            Some(&VocalRecallWarning::OutOfScope(vec![1]))
+        );
+        assert_eq!(plan.recall_warning(songs[2].internal_scene_id), None);
+        songs[1].scoped_channels.push(full);
+        let expected = songs.clone();
+        assert!(setup.edit(&mut songs, VocalEdit::Push(plan)).is_err());
+        assert_eq!(songs, expected);
     }
 
     #[test]

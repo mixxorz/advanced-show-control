@@ -20,7 +20,7 @@ pub(crate) use scene_alignment::{align_scene_configs, scene_alignment_diagnostic
 pub(crate) use state::ScenesState;
 pub use types::{ChannelConfig, ChannelRef, SceneConfig, SceneDocument, SceneScopeToggles};
 
-pub use vocals::{VocalEdit, VocalPlan, VocalSetup};
+pub use vocals::{VocalEdit, VocalPlan, VocalRecallWarning, VocalSetup};
 
 pub(crate) fn is_supported_scope_group(group: i32) -> bool {
     matches!(group, 0..=8 | 12)

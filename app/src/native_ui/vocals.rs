@@ -20,7 +20,7 @@ use super::theme::{
     CONSOLE_SECONDARY, SCROLLBAR_CONTENT_INSET, STATUS_WARNING,
 };
 use crate::projector::AppViewState;
-use crate::scenes::{SceneConfig, VocalEdit, VocalPlan, VocalSetup};
+use crate::scenes::{SceneConfig, VocalEdit, VocalPlan, VocalRecallWarning, VocalSetup};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
@@ -329,11 +329,23 @@ impl VocalsView {
         let rows = self.snapshot.scene_configs.iter().map(|scene| {
             let id = scene.internal_scene_id;
             let warning = if scene.scene_index.is_none() {
-                Some("Unlinked")
+                Some("Unlinked".to_owned())
             } else if self.snapshot.vocals.leads.contains_key(&id) && !plan.includes(id) {
-                Some("Skipped · check stored inputs")
+                Some("Skipped · check stored inputs".to_owned())
             } else {
-                None
+                plan.recall_warning(id).map(|warning| match warning {
+                    VocalRecallWarning::FadersOff => {
+                        "Faders off · no vocal levels recalled".to_owned()
+                    }
+                    VocalRecallWarning::OutOfScope(channels) => {
+                        let inputs = channels
+                            .iter()
+                            .map(|ch| format!("{:02}", ch + 1))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("Outside recall scope · CH {inputs}")
+                    }
+                })
             };
             div()
                 .flex()
@@ -355,12 +367,12 @@ impl VocalsView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .child(scene.scene_name.clone()),
+                        .child(div().truncate().child(scene.scene_name.clone()))
+                        .when_some(warning, |column, text| {
+                            column
+                                .child(div().text_color(rgb(STATUS_WARNING)).text_sm().child(text))
+                        }),
                 )
-                .when_some(warning, |row, text| {
-                    row.child(div().text_color(rgb(STATUS_WARNING)).text_sm().child(text))
-                })
                 .child(self.lead_selector(scene))
         });
         let hint = "Other vocal mics get the backing level. Scenes without a lead stay unchanged.";
@@ -403,6 +415,7 @@ impl Render for VocalsView {
         let setup = &self.snapshot.vocals;
         let plan = setup.plan(&self.snapshot.scene_configs);
         let count = plan.song_count();
+        let warnings = plan.warning_count();
         let skipped = setup.leads.len() - count;
         let review = self.review.is_some();
         let summary = format!(
@@ -467,6 +480,13 @@ impl Render for VocalsView {
                             .flex()
                             .gap_3()
                             .child(summary)
+                            .when(warnings > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_color(rgb(STATUS_WARNING))
+                                        .child(format!("Check recall scope ({warnings})")),
+                                )
+                            })
                             .when(skipped > 0, |row| {
                                 row.child(
                                     div()
