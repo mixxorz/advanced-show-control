@@ -1011,6 +1011,17 @@ async fn dispatch_scenes_command(
                 .unwrap_or(Err(AppCommandError::ScenesUnavailable));
             let _ = reply.send(result);
         }
+        ScenesCommand::EditVocals { edit, reply } => {
+            let result = mutate_scene_state(
+                recall_state,
+                |state| state.edit_vocals(edit),
+                event_bus,
+                generation,
+            );
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
+        }
         ScenesCommand::SetSceneDuration {
             internal_scene_id,
             duration_ms,
@@ -2002,6 +2013,7 @@ mod tests {
             install_scene_document(
                 &handle,
                 SceneDocument {
+                    vocals: Default::default(),
                     scene_configs,
                     selected_scene_internal_id: None,
                 },
@@ -2175,6 +2187,7 @@ mod tests {
             install_scene_document(
                 &handle,
                 SceneDocument {
+                    vocals: Default::default(),
                     scene_configs,
                     selected_scene_internal_id: None,
                 },
@@ -2343,6 +2356,7 @@ mod tests {
             install_scene_document(
                 &handle,
                 SceneDocument {
+                    vocals: Default::default(),
                     scene_configs,
                     selected_scene_internal_id: None,
                 },
@@ -3826,6 +3840,7 @@ mod tests {
         install_scene_document(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![queue_scene(1, "Intro"), queue_scene(2, "Verse")],
                 selected_scene_internal_id: None,
             },
@@ -3924,6 +3939,7 @@ mod tests {
         install_scene_document(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![queue_scene(1, "Intro"), queue_scene(2, "Verse")],
                 selected_scene_internal_id: None,
             },
@@ -4052,6 +4068,7 @@ mod tests {
         install_scene_document(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![queue_scene(1, "Intro")],
                 selected_scene_internal_id: None,
             },
@@ -4161,6 +4178,7 @@ mod tests {
         install_scene_document(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![queue_scene(1, "Intro")],
                 selected_scene_internal_id: None,
             },
@@ -4226,6 +4244,7 @@ mod tests {
         install_scene_document(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![queue_scene(1, "Intro")],
                 selected_scene_internal_id: None,
             },
@@ -4472,6 +4491,7 @@ mod tests {
         install_scene_document(
             &scenes,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![
                     queue_scene_with_fader(1, "Intro", 0),
                     queue_scene(2, "Verse"),
@@ -4651,6 +4671,7 @@ mod tests {
         install_scene_document(
             &scenes,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![
                     queue_scene_with_fader(1, "Intro", 1_000),
                     queue_scene(2, "Verse"),
@@ -5580,6 +5601,7 @@ mod tests {
         crate::session::tests::replace_scenes(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![SceneConfig {
                     internal_scene_id: scene_id,
                     scene_index: Some(3),
@@ -5663,6 +5685,7 @@ mod tests {
         crate::session::tests::replace_scenes(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![SceneConfig {
                     internal_scene_id: scene_id,
                     scene_index: Some(1),
@@ -5761,6 +5784,7 @@ mod tests {
         crate::session::tests::replace_scenes(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![source.clone(), destination, other_source.clone()],
                 selected_scene_internal_id: None,
             },
@@ -6441,6 +6465,7 @@ mod tests {
         install_scene_document(
             &handle,
             SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![
                     SceneConfig {
                         internal_scene_id: source_id,
@@ -7357,6 +7382,7 @@ mod tests {
 
     fn intro_scene_document_with_duration(duration_ms: u64) -> SceneDocument {
         SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![SceneConfig {
                 internal_scene_id: intro_internal_scene_id(),
                 scene_index: Some(1),

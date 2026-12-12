@@ -797,6 +797,7 @@ fn empty_scene(scene: &SceneConfig) -> bool {
 
 fn write_fixture(path: &Path, scene_configs: Vec<ShowFileSceneConfig>) -> Result<(), String> {
     let file = ShowFile {
+        vocals: Default::default(),
         schema_version: SHOW_FILE_SCHEMA_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         saved_at: "1970-01-01T00:00:00.000Z".to_string(),

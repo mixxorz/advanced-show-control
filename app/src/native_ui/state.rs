@@ -187,6 +187,7 @@ impl GoSubmissionGuard {
 pub enum MainTab {
     Scenes,
     CueLists,
+    Vocals,
     Logs,
     Settings,
 }

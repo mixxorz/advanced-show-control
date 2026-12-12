@@ -77,6 +77,7 @@ impl ProjectionCache {
             channels: state.display.channels.clone(),
             fade_state: state.display.fade_state.clone(),
             lockout: state.show.lockout,
+            vocals: state.scenes.vocals.clone(),
             scene_configs: state.scenes.scene_configs.clone(),
             scene_settings_clipboard_available: state.scenes.scene_settings_clipboard_available,
             cue_lists: state.cue_lists.document.cue_lists.clone(),
@@ -192,6 +193,7 @@ mod tests {
                 ..Default::default()
             },
             scenes: ScenesProjectionState {
+                vocals: Default::default(),
                 scene_configs: vec![crate::scenes::SceneConfig {
                     internal_scene_id: uuid::Uuid::from_u128(1),
                     scene_index: Some(1),
@@ -433,6 +435,7 @@ mod tests {
                 last_event_at: None,
             },
             scenes: crate::scenes::ScenesProjectionState {
+                vocals: Default::default(),
                 scene_configs: vec![crate::scenes::SceneConfig {
                     internal_scene_id: uuid::Uuid::from_u128(0x11111111111141118111111111111111),
                     scene_index: Some(5),

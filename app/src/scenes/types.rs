@@ -60,6 +60,8 @@ impl SceneConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SceneDocument {
+    #[serde(default)]
+    pub vocals: super::VocalSetup,
     pub scene_configs: Vec<SceneConfig>,
     pub selected_scene_internal_id: Option<Uuid>,
 }
@@ -67,6 +69,7 @@ pub struct SceneDocument {
 impl SceneDocument {
     pub fn empty() -> Self {
         Self {
+            vocals: Default::default(),
             scene_configs: Vec::new(),
             selected_scene_internal_id: None,
         }
@@ -204,6 +207,7 @@ mod tests {
     fn scene_document_round_trips_uuid_selection_and_rejects_malformed_ids() {
         let internal_scene_id = Uuid::parse_str("66666666-6666-4666-8666-666666666666").unwrap();
         let document = SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![SceneConfig {
                 internal_scene_id,
                 scene_index: Some(12),

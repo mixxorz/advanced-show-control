@@ -593,6 +593,7 @@ fn pending_new_show(
                     &peers,
                     SessionDocument {
                         scenes: SceneDocument {
+                            vocals: Default::default(),
                             scene_configs,
                             selected_scene_internal_id,
                         },
@@ -885,6 +886,7 @@ fn load_show_file_for_lv1(
         lockout: imported.lockout,
         generated_internal_scene_ids: imported.generated_internal_scene_ids,
         scene_document: SceneDocument {
+            vocals: imported.snapshot.vocals,
             scene_configs: aligned_scene_configs,
             selected_scene_internal_id,
         },
@@ -1054,6 +1056,7 @@ mod tests {
 
     fn show_file(scenes: Vec<ShowFileSceneConfig>) -> ShowFile {
         ShowFile {
+            vocals: Default::default(),
             schema_version: crate::show::SHOW_FILE_SCHEMA_VERSION,
             app_version: "test".to_string(),
             saved_at: "123".to_string(),
@@ -1728,6 +1731,7 @@ mod tests {
         crate::session::tests::replace_scenes(
             &scenes,
             crate::scenes::SceneDocument {
+                vocals: Default::default(),
                 scene_configs: vec![scene_config(21, Some(4), "Roundtrip", 3_500)],
                 selected_scene_internal_id: None,
             },
@@ -1864,6 +1868,7 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("show-load-{}.ascs", Uuid::new_v4()));
         let file = crate::show::show_file::ShowFile {
+            vocals: Default::default(),
             schema_version: crate::show::SHOW_FILE_SCHEMA_VERSION,
             app_version: "test".to_string(),
             saved_at: "123".to_string(),
@@ -1936,6 +1941,7 @@ mod tests {
         let cue_entry_id = Uuid::new_v4();
         let missing_scene_id = Uuid::new_v4();
         let file = crate::show::show_file::ShowFile {
+            vocals: Default::default(),
             schema_version: crate::show::SHOW_FILE_SCHEMA_VERSION,
             app_version: "test".to_string(),
             saved_at: "123".to_string(),

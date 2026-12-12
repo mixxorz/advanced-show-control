@@ -99,6 +99,7 @@ mod tests {
         crate::show_file::write_show_file(
             &path,
             &ShowFile {
+                vocals: Default::default(),
                 schema_version: crate::show::SHOW_FILE_SCHEMA_VERSION,
                 app_version: "test".to_string(),
                 saved_at: "123".to_string(),

@@ -143,6 +143,7 @@ impl AppRoot {
                 dispatcher.clone(),
                 scenes,
                 cue_lists.clone(),
+                cx.new(|cx| super::vocals::VocalsView::new(dispatcher.clone(), window, cx)),
                 settings,
                 cx.new(|_| LogsView::new(initial)),
                 go_submissions.clone(),

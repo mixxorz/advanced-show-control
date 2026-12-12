@@ -232,6 +232,7 @@ mod tests {
             .to_vec();
         let mut state = ScenesState::default();
         state.replace_snapshot(SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![SceneConfig {
                 internal_scene_id: scene_id,
                 scene_index: Some(0),

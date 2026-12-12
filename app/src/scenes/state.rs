@@ -136,6 +136,7 @@ enum RecallGate {
 
 #[derive(Debug, Default)]
 pub struct ScenesState {
+    vocals: super::VocalSetup,
     scene_configs: Vec<SceneConfig>,
     selected_scene_internal_id: Option<uuid::Uuid>,
     scene_settings_clipboard: ClipboardState,
@@ -147,6 +148,7 @@ pub struct ScenesState {
 impl ScenesState {
     pub(crate) fn projection_state(&self) -> crate::scenes::ScenesProjectionState {
         crate::scenes::ScenesProjectionState {
+            vocals: self.vocals.clone(),
             scene_configs: self.scene_configs.clone(),
             selected_scene_internal_id: self.selected_scene_internal_id,
             scene_settings_clipboard_available: self.scene_settings_clipboard.contents().is_some(),
@@ -162,12 +164,14 @@ impl ScenesState {
      */
     pub(crate) fn snapshot(&self) -> SceneDocument {
         SceneDocument {
+            vocals: self.vocals.clone(),
             scene_configs: self.scene_configs.clone(),
             selected_scene_internal_id: self.selected_scene_internal_id,
         }
     }
 
     pub(crate) fn replace_snapshot(&mut self, snapshot: SceneDocument) {
+        self.vocals = snapshot.vocals;
         self.scene_configs = snapshot.scene_configs;
         self.selected_scene_internal_id = snapshot.selected_scene_internal_id;
     }
@@ -182,6 +186,10 @@ impl ScenesState {
         self.replace_snapshot(snapshot);
         self.scene_settings_clipboard = ClipboardState::Empty;
         self.reset_recall_tracking();
+    }
+
+    pub(crate) fn edit_vocals(&mut self, edit: super::VocalEdit) -> Result<bool, String> {
+        self.vocals.edit(&mut self.scene_configs, edit)
     }
 
     pub(crate) fn get_scene_config(&self, internal_scene_id: uuid::Uuid) -> Option<SceneConfig> {
@@ -325,6 +333,7 @@ impl ScenesState {
             }
             let removed_internal_scene_id = self.scene_configs[target_index].internal_scene_id;
             self.scene_configs.remove(target_index);
+            self.vocals.leads.remove(&removed_internal_scene_id);
             if self.selected_scene_internal_id == Some(removed_internal_scene_id) {
                 self.selected_scene_internal_id = None;
             }
@@ -367,6 +376,7 @@ impl ScenesState {
             return Err("Scene config not found".to_string());
         };
         self.scene_configs.remove(index);
+        self.vocals.leads.remove(&internal_scene_id);
         if self.selected_scene_internal_id == Some(internal_scene_id) {
             self.selected_scene_internal_id = None;
         }
@@ -535,6 +545,7 @@ mod tests {
 
     fn replace_scene_configs(state: &mut ScenesState, scene_configs: Vec<SceneConfig>) {
         state.replace_snapshot(SceneDocument {
+            vocals: Default::default(),
             scene_configs,
             selected_scene_internal_id: None,
         });
@@ -592,6 +603,7 @@ mod tests {
     fn link_scene_config_uses_current_scene_list_entry() {
         let mut state = ScenesState::default();
         state.replace_snapshot(SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![SceneConfig {
                 internal_scene_id: uuid::Uuid::from_u128(1),
                 scene_index: None,
@@ -619,6 +631,7 @@ mod tests {
     fn link_scene_config_by_index_reuses_missing_target_error() {
         let mut state = ScenesState::default();
         state.replace_snapshot(SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![SceneConfig {
                 internal_scene_id: uuid::Uuid::from_u128(1),
                 scene_index: None,
@@ -820,6 +833,7 @@ mod tests {
         assert!(state.is_scene_list_edit_suppressed(now + Duration::from_millis(10)));
 
         state.replace_snapshot_for_session(SceneDocument {
+            vocals: Default::default(),
             scene_configs: vec![SceneConfig {
                 internal_scene_id: uuid::Uuid::from_u128(1),
                 scene_index: Some(1),

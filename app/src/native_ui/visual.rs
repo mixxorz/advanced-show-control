@@ -218,13 +218,15 @@ mod macos {
             let session_menu = window.find("session-menu").bounds();
             let scenes_tab = window.find("tab-Scenes").bounds();
             let cue_lists_tab = window.find("tab-Cue Lists").bounds();
+            let vocals_tab = window.find("tab-Vocals").bounds();
             let logs_tab = window.find("tab-Logs").bounds();
             assert_eq!(session_menu.size.width, session_menu.size.height);
             assert_eq!(session_menu.top(), top_bar.top() + px(1.));
             assert_eq!(session_menu.bottom(), top_bar.bottom() - px(1.));
             assert_eq!(session_menu.right(), scenes_tab.left());
             assert!(window.try_find("tab-Events").is_none());
-            assert_eq!(cue_lists_tab.right(), logs_tab.left());
+            assert_eq!(cue_lists_tab.right(), vocals_tab.left());
+            assert_eq!(vocals_tab.right(), logs_tab.left());
 
             let connection_dot = window.find("connection-status-dot").bounds();
             let connection_label = window.find("connection-status-label").bounds();
@@ -325,6 +327,16 @@ mod macos {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("popup-menu").is_none());
+            let before_review = observed_dispatcher.dispatched_count();
+            window.click("tab-Vocals", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("cancel-vocals").is_none());
+            window.click("push-vocals", cx);
+            window.render_frame(cx);
+            window.click("cancel-vocals", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("cancel-vocals").is_none());
+            assert_eq!(observed_dispatcher.dispatched_count(), before_review);
             window.click("tab-Cue Lists", cx);
             window.render_frame(cx);
             assert!(
@@ -1367,6 +1379,11 @@ mod macos {
                 AppFadeState::Idle
             },
             lockout,
+            vocals: crate::scenes::VocalSetup {
+                singers: [(1, "Sam".into())].into(),
+                leads: [(scene_a, 1)].into(),
+                ..Default::default()
+            },
             scene_configs,
             cue_lists: vec![CueList {
                 id: list_id,

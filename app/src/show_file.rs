@@ -286,6 +286,7 @@ mod tests {
 
     fn show_file() -> ShowFile {
         ShowFile {
+            vocals: Default::default(),
             schema_version: SHOW_FILE_SCHEMA_VERSION,
             app_version: "0.1.0".to_string(),
             saved_at: "123".to_string(),
