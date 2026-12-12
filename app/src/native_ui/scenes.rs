@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -101,7 +101,10 @@ pub struct ScenesView {
     duration_identity: Option<(Uuid, u64)>,
     duration_edit: DeferredCommit,
     duration_command: ProjectedEdit<(Uuid, u64)>,
-    selected_link_target: Option<i32>,
+    selected_link_target: Option<SceneSummary>,
+    link_search: Entity<InputState>,
+    link_search_scroll: ScrollHandle,
+    _link_search_subscription: Subscription,
     overwrite: OverwriteConfirmation,
     overwrite_focus: FocusHandle,
     _duration_subscription: Subscription,
@@ -135,7 +138,16 @@ impl ScenesView {
                 _ => {}
             },
         );
-        let selected_link_target = default_link_target(&snapshot);
+        let link_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Scene name or number"));
+        let link_search_subscription = cx.subscribe(&link_search, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.selected_link_target = None;
+                this.link_search_scroll
+                    .set_offset(gpui_kit::point(px(0.), px(0.)));
+                cx.notify();
+            }
+        });
 
         Self {
             snapshot,
@@ -146,7 +158,10 @@ impl ScenesView {
             duration_identity,
             duration_edit: DeferredCommit::default(),
             duration_command: ProjectedEdit::default(),
-            selected_link_target,
+            selected_link_target: None,
+            link_search,
+            link_search_scroll: ScrollHandle::default(),
+            _link_search_subscription: link_search_subscription,
             overwrite: OverwriteConfirmation::Closed,
             overwrite_focus: cx.focus_handle(),
             _duration_subscription: subscription,
@@ -209,19 +224,26 @@ impl ScenesView {
             self.duration_command.clear();
         }
         if previous_scene_id != next_scene_id
-            || !snapshot
-                .scenes
-                .iter()
-                .any(|scene| Some(scene.index) == self.selected_link_target)
+            || selected_scene(&snapshot).is_some_and(|scene| scene.scene_index.is_some())
         {
-            self.selected_link_target = default_link_target(&snapshot);
+            self.selected_link_target = None;
+            if !self.link_search.read(cx).value().is_empty() {
+                self.link_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        } else if self
+            .selected_link_target
+            .as_ref()
+            .is_some_and(|target| !snapshot.scenes.contains(target))
+        {
+            self.selected_link_target = None;
         }
         let invalid_overwrite = self.overwrite.request().is_some_and(|pending| {
-            !selected_scene(&snapshot)
-                .is_some_and(|scene| scene.internal_scene_id == pending.source_id)
-                || !snapshot.scenes.iter().any(|scene| {
-                    scene.index == pending.target_index && scene.name == pending.target_name
-                })
+            !selected_scene(&snapshot).is_some_and(|scene| {
+                scene.internal_scene_id == pending.source_id && scene.scene_index.is_none()
+            }) || !snapshot.scenes.iter().any(|scene| {
+                scene.index == pending.target_index && scene.name == pending.target_name
+            })
         });
         if invalid_overwrite {
             self.overwrite.take_request();
@@ -570,7 +592,16 @@ impl ScenesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let scene_id = scene.internal_scene_id;
+        let query = self.link_search.read(cx).value().to_string();
+        let targets = link_targets(&self.snapshot.scenes, &scene.scene_name, &query);
+        let empty_message = if self.snapshot.scenes.is_empty() {
+            "No LV1 scenes available."
+        } else {
+            "No scenes match your search."
+        };
+
         div()
+            .flex_shrink_0()
             .p_3()
             .flex()
             .flex_col()
@@ -584,25 +615,87 @@ impl ScenesView {
                     .child("Scene is currently unlinked"),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(self.snapshot.scenes.iter().map(|target| {
-                        let index = target.index;
-                        bordered_button(("link-target", index as u64))
-                            .label(
-                                format!("{} {}", format_scene_number(Some(index)), target.name)
-                                    .to_uppercase(),
-                            )
-                            .small()
-                            .selected(self.selected_link_target == Some(index))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_link_target = Some(index);
-                                cx.notify();
-                            }))
-                    })),
+                Input::new(&self.link_search)
+                    .id("link-scene-search")
+                    .aria_label("Search LV1 scenes"),
             )
+            .when(targets.is_empty(), |panel| {
+                panel.child(div().text_color(rgb(CONSOLE_MUTED)).child(empty_message))
+            })
+            .when(!targets.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .id("link-scene-results")
+                        .relative()
+                        .track_scroll(&self.link_search_scroll)
+                        .max_h(px(132.))
+                        .overflow_y_scroll()
+                        .child(div().pr_3().flex().flex_col().gap_1().children(
+                            targets.into_iter().map(|target| {
+                                let selected = self.selected_link_target.as_ref() == Some(target);
+                                let same_name = target
+                                    .name
+                                    .trim()
+                                    .eq_ignore_ascii_case(scene.scene_name.trim());
+                                let occupied = self
+                                    .snapshot
+                                    .scene_configs
+                                    .iter()
+                                    .any(|config| config.scene_index == Some(target.index));
+                                let number = format_scene_number(Some(target.index));
+                                let button = bordered_button(SharedString::from(format!(
+                                    "link-target-{}",
+                                    target.index
+                                )))
+                                .small()
+                                .w_full()
+                                .selected(selected)
+                                .accessibility_label(format!(
+                                    "{number} {}{}",
+                                    target.name,
+                                    if occupied { " (has fade settings)" } else { "" },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(div().font_family("Fira Code").child(number))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .child(target.name.clone()),
+                                        )
+                                        .when(same_name, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_color(rgb(CONSOLE_SECONDARY))
+                                                    .child("Same name"),
+                                            )
+                                        })
+                                        .when(occupied, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_color(rgb(STATUS_WARNING))
+                                                    .child("Has fade settings"),
+                                            )
+                                        }),
+                                );
+                                let target = target.clone();
+                                button.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_link_target = Some(target.clone());
+                                    cx.notify();
+                                }))
+                            }),
+                        ))
+                        .child(vertical_scrollbar_overlay(&self.link_search_scroll)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -631,17 +724,30 @@ impl ScenesView {
                             })),
                     ),
             )
+            .when(
+                self.selected_link_target.is_none() && !self.snapshot.scenes.is_empty(),
+                |panel| {
+                    panel.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(CONSOLE_MUTED))
+                            .child("Select a result to enable Link to Scene."),
+                    )
+                },
+            )
     }
 
     fn request_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = selected_scene(&self.snapshot) else {
+        let Some(source) =
+            selected_scene(&self.snapshot).filter(|scene| scene.scene_index.is_none())
+        else {
             return;
         };
         let Some(target) = self
             .snapshot
             .scenes
             .iter()
-            .find(|scene| Some(scene.index) == self.selected_link_target)
+            .find(|scene| Some(*scene) == self.selected_link_target.as_ref())
         else {
             return;
         };
@@ -735,7 +841,7 @@ impl ScenesView {
                     )
                     .child(
                         div().text_color(rgb(CONSOLE_SECONDARY)).child(
-                            "Only Advanced Show Control fade settings are replaced. The actual LV1 scene is not changed.",
+                            "Existing cues may lose their scene link, and any lead assignment on the replaced fade is removed. The LV1 scene is unchanged.",
                         ),
                     )
                     .child(
@@ -772,8 +878,9 @@ impl ScenesView {
             self.snapshot.scenes.iter().any(|scene| {
                 scene.index == pending.target_index && scene.name == pending.target_name
             });
-        let exact_source_exists = selected_scene(&self.snapshot)
-            .is_some_and(|scene| scene.internal_scene_id == pending.source_id);
+        let exact_source_exists = selected_scene(&self.snapshot).is_some_and(|scene| {
+            scene.internal_scene_id == pending.source_id && scene.scene_index.is_none()
+        });
         if exact_target_exists && exact_source_exists {
             let conflict = self
                 .snapshot
@@ -1067,18 +1174,33 @@ fn duplicate_scene_names(scenes: &[SceneConfig]) -> Vec<String> {
         .collect()
 }
 
-fn default_link_target(snapshot: &AppViewState) -> Option<i32> {
-    snapshot
-        .scenes
+fn link_targets<'a>(
+    scenes: &'a [SceneSummary],
+    source_name: &str,
+    query: &str,
+) -> Vec<&'a SceneSummary> {
+    let query = query.trim().to_lowercase();
+    let number = query
+        .strip_prefix('#')
+        .unwrap_or(&query)
+        .parse::<i32>()
+        .ok();
+    let mut targets: Vec<_> = scenes
         .iter()
-        .find(|scene| {
-            !snapshot
-                .scene_configs
-                .iter()
-                .any(|config| config.scene_index == Some(scene.index))
+        .filter(|target| {
+            if let Some(number) = number {
+                return target.index.checked_add(1) == Some(number);
+            }
+            let label = format!(
+                "{} {}",
+                format_scene_number(Some(target.index)),
+                target.name.to_lowercase()
+            );
+            query.split_whitespace().all(|word| label.contains(word))
         })
-        .or_else(|| snapshot.scenes.first())
-        .map(|scene| scene.index)
+        .collect();
+    targets.sort_by_key(|target| !target.name.trim().eq_ignore_ascii_case(source_name.trim()));
+    targets
 }
 
 fn normalize_duration(draft: &str) -> Option<u64> {
@@ -1222,6 +1344,41 @@ mod tests {
             scoped_channels: vec![],
             scope_toggles: SceneScopeToggles::default(),
         }
+    }
+
+    #[test]
+    fn relinking_surfaces_matching_names_and_filters_by_console_number_or_name() {
+        let console = [
+            SceneSummary {
+                index: 0,
+                name: "Opening".into(),
+            },
+            SceneSummary {
+                index: 19,
+                name: "[SETUP] CANTATA START".into(),
+            },
+            SceneSummary {
+                index: 20,
+                name: "[SETUP] Cantata Reset".into(),
+            },
+            SceneSummary {
+                index: 34,
+                name: "[SETUP] Cantata Start".into(),
+            },
+        ];
+        let slots = |query| {
+            link_targets(&console, "[SETUP] Cantata Start", query)
+                .into_iter()
+                .map(|scene| scene.index + 1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slots(""), vec![20, 35, 1, 21]);
+        assert_eq!(slots("020"), vec![20]);
+        assert_eq!(slots("20"), vec![20]);
+        assert_eq!(slots("#020"), vec![20]);
+        assert_eq!(slots("cantata reset"), vec![21]);
+        assert_eq!(slots("  CANTATA start  "), vec![20, 35]);
+        assert!(slots("never matches").is_empty());
     }
 
     #[test]

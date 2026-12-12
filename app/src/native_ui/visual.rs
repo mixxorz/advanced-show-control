@@ -778,6 +778,16 @@ mod macos {
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            let before_link = observed_dispatcher.dispatched_count();
+            window.click("link-scene", cx);
+            assert_eq!(observed_dispatcher.dispatched_count(), before_link);
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_none());
+            window.click("link-scene-search", cx);
+            window.input("001", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("link-target-1").is_none());
+            window.click("link-target-0", cx);
+            window.render_frame(cx);
             window.click("link-scene", cx);
         })?;
         cx.run_until_parked();

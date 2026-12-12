@@ -77,14 +77,11 @@ For successive recalls sent by Advanced Show Control, the optional [ASC recall i
 
 When an LV1 scene can no longer be found, its scene fade becomes unlinked. Its fade time and scope are retained, but **Store** and **Recall** are unavailable.
 
-![An unlinked scene fade with linking controls.](assets/screenshots/scenes-unlinked.png)
-
 1. Select the unlinked scene fade.
-2. Choose the intended scene from **LV1 Scene**.
-3. Select **Link to scene**.
-4. Confirm the scene number and name.
+2. Search by LV1 scene number or name, or scroll the list. Same-name matches appear first, but nothing is selected automatically.
+3. Check the number and name, select the intended scene, then choose **Link to scene**.
 
-If **Overwrite Existing Fade Settings?** appears, continue only when you intend to replace the fade already linked to that LV1 scene.
+If **Overwrite Existing Fade Settings?** appears, continue only when you intend to replace the fade already linked to that LV1 scene. Cues referencing the replaced fade may lose their scene link, and its Vocals lead assignment is removed.
 
 **Delete** removes the scene fade from Advanced Show Control. It does not delete the scene in LV1.
 
