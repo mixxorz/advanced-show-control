@@ -24,6 +24,7 @@ use super::theme::{
     ACCENT_ORANGE, CONSOLE_BG, CONSOLE_CHROME, CONSOLE_LINE, CONSOLE_MUTED, CONSOLE_PRIMARY,
     CONSOLE_SECONDARY, STATUS_CUED, STATUS_CURRENT, STATUS_DANGER, STATUS_WARNING,
 };
+use super::vocals::VocalsView;
 use super::{CommandDispatcher, MainTab};
 
 type OpenConnection = dyn Fn(&mut Window, &mut gpui_kit::App);
@@ -40,6 +41,7 @@ pub struct AppShell {
     dispatcher: CommandDispatcher,
     scenes: Entity<ScenesView>,
     cue_lists: Entity<CueListsView>,
+    vocals: Entity<VocalsView>,
     settings: Entity<SettingsView>,
     logs: Entity<LogsView>,
     go_submissions: Rc<RefCell<GoSubmissionGuard>>,
@@ -55,6 +57,7 @@ impl AppShell {
         dispatcher: CommandDispatcher,
         scenes: Entity<ScenesView>,
         cue_lists: Entity<CueListsView>,
+        vocals: Entity<VocalsView>,
         settings: Entity<SettingsView>,
         logs: Entity<LogsView>,
         go_submissions: Rc<RefCell<GoSubmissionGuard>>,
@@ -79,6 +82,7 @@ impl AppShell {
             dispatcher,
             scenes,
             cue_lists,
+            vocals,
             settings,
             logs,
             go_submissions,
@@ -155,6 +159,9 @@ impl AppShell {
         self.cue_lists.update(cx, |cue_lists, cx| {
             cue_lists.command_finished(command_id, failed, window, cx)
         });
+        self.vocals.update(cx, |vocals, cx| {
+            vocals.command_finished(command_id, failed, cx)
+        });
         self.settings.update(cx, |settings, cx| {
             settings.command_finished(command_id, failed, window, cx)
         });
@@ -171,6 +178,9 @@ impl AppShell {
             view.set_snapshot(snapshot.clone(), window, cx)
         });
         self.cue_lists.update(cx, |view, cx| {
+            view.set_snapshot(snapshot.clone(), window, cx)
+        });
+        self.vocals.update(cx, |view, cx| {
             view.set_snapshot(snapshot.clone(), window, cx)
         });
         self.settings.update(cx, |view, cx| {
@@ -206,6 +216,7 @@ impl AppShell {
                     this.settings
                         .update(cx, |settings, cx| settings.cancel_capture(cx));
                 }
+                this.vocals.update(cx, |view, _| view.cancel_review());
                 this.active_tab = tab;
                 cx.notify();
             }))
@@ -216,6 +227,7 @@ impl AppShell {
         match self.active_tab {
             MainTab::Scenes => self.scenes.clone().into_any_element(),
             MainTab::CueLists => self.cue_lists.clone().into_any_element(),
+            MainTab::Vocals => self.vocals.clone().into_any_element(),
             MainTab::Logs => self.logs.clone().into_any_element(),
             MainTab::Settings => self.settings.clone().into_any_element(),
         }
@@ -274,6 +286,7 @@ impl Render for AppShell {
                             self.tab(MainTab::Scenes, "Scenes", cx).into_any_element(),
                             self.tab(MainTab::CueLists, "Cue Lists", cx)
                                 .into_any_element(),
+                            self.tab(MainTab::Vocals, "Vocals", cx).into_any_element(),
                             self.tab(MainTab::Logs, "Logs", cx).into_any_element(),
                             self.tab(MainTab::Settings, "Settings", cx)
                                 .into_any_element(),

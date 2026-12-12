@@ -15,6 +15,7 @@ nav = [
   {"Application Shell" = "application-shell.md"},
   {"Scenes" = "scenes.md"},
   {"Cue Lists" = "cue-lists.md"},
+  {"Vocals" = "vocals.md"},
   {"Settings" = "settings.md"},
   {"Logs" = "logs.md"},
   {"Troubleshooting" = "troubleshooting.md"},

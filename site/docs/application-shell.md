@@ -6,7 +6,7 @@ The application shell keeps the controls you need during a show in one place: co
 
 ## Top bar
 
-The square burger button immediately before **Scenes** opens the session menu. Use the tabs to move between **Scenes**, **Cue Lists**, **Logs**, and **Settings**.
+The square burger button immediately before **Scenes** opens the session menu. Use the tabs to move between **Scenes**, **Cue Lists**, [**Vocals**](vocals.md), **Logs**, and **Settings**.
 
 The connection indicator shows a green, amber, or red dot beside **Connected**, **Connecting**, or **Offline**, respectively. Select the console-name button and its trailing arrow to open **Connect to LV1** or change consoles.
 
