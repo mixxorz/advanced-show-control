@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::logging::UiLogEvent;
 use crate::projector::{AppLogEntry, AppViewState};
@@ -66,6 +66,37 @@ impl ProjectionCache {
         self.state_version = self.state_version.saturating_add(1);
         let state_version = self.state_version;
 
+        // Alignment retains unmatched defaults in the document. Only hide them from scene
+        // choices when no saved settings, cue (including inactive lists) or lead uses them.
+        let referenced_scenes: HashSet<_> = state
+            .cue_lists
+            .document
+            .cue_lists
+            .iter()
+            .flat_map(|list| &list.entries)
+            .map(|entry| entry.scene_internal_id)
+            .chain(state.scenes.vocals.leads.keys().copied())
+            .collect();
+        let scene_configs: Vec<_> = state
+            .scenes
+            .scene_configs
+            .iter()
+            .filter(|scene| {
+                scene.scene_index.is_some()
+                    || scene.duration_ms != 0
+                    || !scene.channel_configs.is_empty()
+                    || !scene.scoped_channels.is_empty()
+                    || scene.scope_toggles != Default::default()
+                    || referenced_scenes.contains(&scene.internal_scene_id)
+            })
+            .cloned()
+            .collect();
+        let selected_scene_internal_id = state.scenes.selected_scene_internal_id.filter(|id| {
+            scene_configs
+                .iter()
+                .any(|scene| scene.internal_scene_id == *id)
+        });
+
         AppViewState {
             connection: state.display.connection.clone(),
             discovered_lv1_systems: state.show.discovered_lv1_systems.clone(),
@@ -78,13 +109,13 @@ impl ProjectionCache {
             fade_state: state.display.fade_state.clone(),
             lockout: state.show.lockout,
             vocals: state.scenes.vocals.clone(),
-            scene_configs: state.scenes.scene_configs.clone(),
+            scene_configs,
             scene_settings_clipboard_available: state.scenes.scene_settings_clipboard_available,
             cue_lists: state.cue_lists.document.cue_lists.clone(),
             active_cue_list_id: state.cue_lists.document.active_cue_list_id,
             current_cue_entry_id: state.cue_lists.current_cue_entry_id,
             cued_cue_entry_id: state.cue_lists.document.cued_cue_entry_id,
-            selected_scene_internal_id: state.scenes.selected_scene_internal_id,
+            selected_scene_internal_id,
             show_file_name: state.show.show_file_name.clone(),
             show_file_path: state
                 .show
@@ -463,6 +494,79 @@ mod tests {
             Some(uuid::Uuid::from_u128(0x11111111111141118111111111111111))
         );
         assert!(snapshot.scene_settings_clipboard_available);
+    }
+
+    #[test]
+    fn scene_choices_hide_only_unused_unlinked_defaults_after_alignment() {
+        use crate::cue_lists::{CueEntry, CueList};
+        use crate::lv1::SceneListEntry;
+        use crate::scenes::{ChannelConfig, ChannelRef, align_scene_configs};
+        use uuid::Uuid;
+
+        let entries: Vec<_> = [
+            "Linked", "Empty", "Timed", "Stored", "Scoped", "Faders", "Pan", "Cue", "Lead",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| SceneListEntry {
+            index: index as i32,
+            name: name.into(),
+        })
+        .collect();
+        let mut configs = align_scene_configs(Vec::new(), &entries);
+        configs[2].duration_ms = 500;
+        configs[3].channel_configs.push(ChannelConfig {
+            group: 0,
+            channel: 1,
+            fader_db: Some(0.0),
+            pan: None,
+            balance: None,
+            width: None,
+            pan_mode: None,
+        });
+        configs[4].scoped_channels.push(ChannelRef {
+            group: 0,
+            channel: 1,
+        });
+        configs[5].scope_toggles.faders = true;
+        configs[6].scope_toggles.pan = true;
+        let mut state = AppStateSnapshot::default();
+        state.scenes.selected_scene_internal_id = Some(configs[1].internal_scene_id);
+        state.scenes.vocals.singers.insert(0, "Singer".into());
+        state
+            .scenes
+            .vocals
+            .leads
+            .insert(configs[8].internal_scene_id, 0);
+        let document = &mut state.cue_lists.document;
+        document.active_cue_list_id = Some(Uuid::from_u128(1));
+        document.cue_lists = vec![
+            CueList {
+                id: Uuid::from_u128(1),
+                name: "Active".into(),
+                entries: vec![],
+            },
+            CueList {
+                id: Uuid::from_u128(2),
+                name: "Other".into(),
+                entries: vec![CueEntry {
+                    id: Uuid::from_u128(3),
+                    scene_internal_id: configs[7].internal_scene_id,
+                }],
+            },
+        ];
+        state.scenes.scene_configs = align_scene_configs(configs, &entries[..1]);
+
+        let snapshot = ProjectionCache::new().build_snapshot(&state);
+
+        let mut expected = state.scenes.scene_configs.clone();
+        let empty = expected.remove(1);
+        assert_eq!(empty.scene_name, "Empty");
+        assert_eq!(snapshot.scene_configs, expected);
+        assert_eq!(snapshot.selected_scene_internal_id, None);
+        assert_eq!(snapshot.cue_lists, state.cue_lists.document.cue_lists);
+        assert_eq!(snapshot.vocals, state.scenes.vocals);
+        assert_eq!(state.scenes.scene_configs.len(), entries.len());
     }
 
     #[test]

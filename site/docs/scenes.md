@@ -77,6 +77,8 @@ For successive recalls sent by Advanced Show Control, the optional [ASC recall i
 
 When an LV1 scene can no longer be found, its scene fade becomes unlinked. Its fade time and scope are retained, but **Store** and **Recall** are unavailable.
 
+An unlinked scene stays visible if it has a nonzero fade time, stored channel values, a scope selection, a cue in any list, or a Vocals lead. Otherwise, ASC hides it from **Scenes**, **Cue Lists**, and **Vocals** without deleting it from the session.
+
 1. Select the unlinked scene fade.
 2. Search by LV1 scene number or name, or scroll the list. Same-name matches appear first, but nothing is selected automatically.
 3. Check the number and name, select the intended scene, then choose **Link to scene**.
