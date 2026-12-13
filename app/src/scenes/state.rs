@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::lv1::{SceneListEntry, SceneState};
-use crate::scenes::scene_alignment::align_scene_configs;
+use crate::scenes::reconcile_scene_configs;
 use crate::scenes::{ChannelConfig, ChannelRef, SceneConfig, SceneDocument, SceneScopeToggles};
 
 const RECALL_ARMING_DELAY: Duration = Duration::from_millis(2_000);
@@ -391,12 +391,22 @@ impl ScenesState {
         &mut self,
         generation: u64,
         scene_list: Vec<SceneListEntry>,
+        cue_lists: &[crate::cue_lists::CueList],
         now: Instant,
     ) -> bool {
         let previous = self.scene_configs.clone();
         self.observe_scene_list(scene_list.clone(), now);
-        self.scene_configs =
-            align_scene_configs(std::mem::take(&mut self.scene_configs), &scene_list);
+        self.scene_configs = reconcile_scene_configs(
+            std::mem::take(&mut self.scene_configs),
+            &scene_list,
+            cue_lists,
+            &self.vocals,
+        );
+        self.selected_scene_internal_id = self.selected_scene_internal_id.filter(|id| {
+            self.scene_configs
+                .iter()
+                .any(|scene| scene.internal_scene_id == *id)
+        });
         self.ready_generation = Some(generation);
         previous != self.scene_configs
     }
@@ -1102,6 +1112,7 @@ mod tests {
                 index: 1,
                 name: "Intro".to_string(),
             }],
+            &[],
             tokio::time::Instant::now(),
         );
         state.mark_scene_library_unavailable();

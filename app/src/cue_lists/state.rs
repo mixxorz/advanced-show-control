@@ -65,6 +65,10 @@ pub struct CueListReconciliation {
 }
 
 impl CueListsState {
+    pub(crate) fn lists(&self) -> &[CueList] {
+        &self.lists
+    }
+
     pub fn document(&self) -> CueListDocument {
         CueListDocument {
             cue_lists: self.lists.clone(),
