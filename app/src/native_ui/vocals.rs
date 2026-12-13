@@ -19,14 +19,13 @@ use super::theme::{
     ACCENT_ORANGE, CONSOLE_LINE, CONSOLE_LINE_SOFT, CONSOLE_MUTED, CONSOLE_PANEL,
     CONSOLE_SECONDARY, SCROLLBAR_CONTENT_INSET, STATUS_WARNING,
 };
-use crate::projector::AppViewState;
+use crate::projector::{AppViewState, ChannelSummary};
 use crate::scenes::{SceneConfig, VocalEdit, VocalPlan, VocalRecallWarning, VocalSetup};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     Lead,
     Backing,
-    Singer(i32),
 }
 
 struct Editor {
@@ -44,6 +43,19 @@ pub(super) struct VocalsView {
     review: Option<VocalPlan>,
     pushed: Option<u64>,
     message: Option<String>,
+}
+
+fn mic_label(channels: &[ChannelSummary], ch: i32) -> String {
+    let number = format!("CH {:02}", ch + 1);
+    match channels
+        .iter()
+        .find(|entry| entry.group == 0 && entry.channel == ch)
+        .map(|entry| entry.name.trim())
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("{number}  {name}"),
+        None => number,
+    }
 }
 
 fn submit(dispatcher: &CommandDispatcher, edit: VocalEdit) -> u64 {
@@ -102,19 +114,11 @@ impl VocalsView {
 
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let setup = &self.snapshot.vocals;
-        self.editors.retain(
-            |field, _| !matches!(field,Field::Singer(ch) if !setup.singers.contains_key(ch)),
-        );
         let fields = [
             (Field::Lead, setup.lead_db.to_string()),
             (Field::Backing, setup.backing_db.to_string()),
         ];
-        for (field, value) in fields.into_iter().chain(
-            setup
-                .singers
-                .iter()
-                .map(|(&ch, name)| (Field::Singer(ch), name.clone())),
-        ) {
+        for (field, value) in fields {
             let editor = self.editors.entry(field).or_insert_with(|| {
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(value.clone()));
                 let subscription = cx.subscribe_in(
@@ -126,32 +130,25 @@ impl VocalsView {
                             if text == this.editors[&field].projected {
                                 return;
                             }
+                            let Some(db) = text
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|&db| VocalSetup::valid_level(db))
+                            else {
+                                this.message = Some("Enter a level from −144 to +10 dB.".into());
+                                input.update(cx, |input, cx| {
+                                    input.set_value(
+                                        this.editors[&field].projected.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                cx.notify();
+                                return;
+                            };
                             let edit = match field {
-                                Field::Singer(ch) => VocalEdit::Singer(ch, text),
-                                Field::Lead | Field::Backing => {
-                                    let Some(db) = text
-                                        .parse::<f64>()
-                                        .ok()
-                                        .filter(|&db| VocalSetup::valid_level(db))
-                                    else {
-                                        this.message =
-                                            Some("Enter a level from −144 to +10 dB.".into());
-                                        input.update(cx, |input, cx| {
-                                            input.set_value(
-                                                this.editors[&field].projected.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                        cx.notify();
-                                        return;
-                                    };
-                                    if field == Field::Lead {
-                                        VocalEdit::LeadDb(db)
-                                    } else {
-                                        VocalEdit::BackingDb(db)
-                                    }
-                                }
+                                Field::Lead => VocalEdit::LeadDb(db),
+                                Field::Backing => VocalEdit::BackingDb(db),
                             };
                             submit(&this.dispatcher, edit);
                         }
@@ -180,7 +177,7 @@ impl VocalsView {
 
     fn mic_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let setup = &self.snapshot.vocals;
-        let available: BTreeSet<_> = self
+        let available: Vec<_> = self
             .snapshot
             .scene_configs
             .iter()
@@ -189,9 +186,12 @@ impl VocalsView {
                 c.group == 0
                     && (0..i32::MAX).contains(&c.channel)
                     && c.fader_db.is_some()
-                    && !setup.singers.contains_key(&c.channel)
+                    && !setup.inputs.contains_key(&c.channel)
             })
             .map(|c| c.channel)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|ch| (ch, mic_label(&self.snapshot.channels, ch)))
             .collect();
         let dispatcher = self.dispatcher.clone();
         let add = bordered_button("add-mic")
@@ -200,13 +200,12 @@ impl VocalsView {
             .dropdown_caret(true)
             .disabled(available.is_empty())
             .dropdown_menu(move |mut menu, _, _| {
-                for &ch in &available {
+                for (ch, label) in &available {
+                    let ch = *ch;
                     let dispatcher = dispatcher.clone();
-                    menu = menu.item(PopupMenuItem::new(format!("Input {}", ch + 1)).on_click(
-                        move |_, _, _| {
-                            submit(&dispatcher, VocalEdit::Add(ch));
-                        },
-                    ));
+                    menu = menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, _| {
+                        submit(&dispatcher, VocalEdit::Add(ch));
+                    }));
                 }
                 menu.scrollable(true)
             });
@@ -218,7 +217,7 @@ impl VocalsView {
                     .py_3()
                     .text_sm()
                     .text_color(rgb(CONSOLE_MUTED))
-                    .child("Singer names stay in this ASC session."),
+                    .child("Channel names come from LV1."),
             )
             .child(
                 div()
@@ -228,14 +227,15 @@ impl VocalsView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .when(setup.singers.is_empty(), |list| {
+                    .when(setup.inputs.is_empty(), |list| {
                         list.child(
                             div()
                                 .p_4()
                                 .child("Store scenes in ASC, then add vocal inputs here."),
                         )
                     })
-                    .children(setup.singers.keys().map(|&ch| {
+                    .children(setup.inputs.keys().map(|&ch| {
+                        let label = mic_label(&self.snapshot.channels, ch);
                         div()
                             .flex()
                             .items_center()
@@ -243,27 +243,12 @@ impl VocalsView {
                             .pl_4()
                             .pr(px(SCROLLBAR_CONTENT_INSET))
                             .py_2()
-                            .child(
-                                div()
-                                    .w(px(52.))
-                                    .text_color(rgb(ACCENT_ORANGE))
-                                    .child(format!("CH {:02}", ch + 1)),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.editors[&Field::Singer(ch)].input)
-                                        .id(("singer", ch as u64))
-                                        .aria_label(format!("Singer on input {}", ch + 1)),
-                                ),
-                            )
+                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                             .child(
                                 bordered_button(("remove-mic", ch as u64))
                                     .small()
                                     .label("×")
-                                    .accessibility_label(format!(
-                                        "Remove input {} and its leads",
-                                        ch + 1
-                                    ))
+                                    .accessibility_label(format!("Remove {label} and its leads"))
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         submit(&this.dispatcher, VocalEdit::Remove(ch));
                                     })),
@@ -297,17 +282,19 @@ impl VocalsView {
         let linked = scene.scene_index.is_some();
         let setup = &self.snapshot.vocals;
         let lead = setup.leads.get(&id).copied();
-        let label = |ch: i32| format!("CH {:02}  {}", ch + 1, setup.singers[&ch]);
+        let label = |ch| mic_label(&self.snapshot.channels, ch);
+        let selected = lead.map(label).unwrap_or_else(|| "No lead".to_owned());
         let options: Vec<_> = std::iter::once((None, "No lead".to_owned()))
-            .chain(setup.singers.keys().map(|&ch| (Some(ch), label(ch))))
+            .chain(setup.inputs.keys().map(|&ch| (Some(ch), label(ch))))
             .collect();
         let dispatcher = self.dispatcher.clone();
         bordered_button(SharedString::from(format!("vocal-lead-{id}")))
-            .w(px(194.))
+            .w(px(224.))
             .dropdown_caret(true)
-            .label(lead.map(label).unwrap_or_else(|| "No lead".to_owned()))
-            .accessibility_label(format!("Lead for {}", scene.scene_name))
-            .disabled(setup.singers.is_empty() || (!linked && lead.is_none()))
+            .accessibility_label(format!("Lead for {}, {selected}", scene.scene_name))
+            .tooltip(selected.clone())
+            .label(selected)
+            .disabled(setup.inputs.is_empty() || (!linked && lead.is_none()))
             .when(lead.is_some(), |b| b.text_color(rgb(ACCENT_ORANGE)))
             .dropdown_menu(move |mut menu, _, _| {
                 for (ch, label) in &options {
@@ -321,7 +308,7 @@ impl VocalsView {
                         });
                     menu = menu.item(item);
                 }
-                menu.min_w(px(194.)).scrollable(true)
+                menu.min_w(px(224.)).scrollable(true)
             })
     }
 
@@ -340,10 +327,10 @@ impl VocalsView {
                     VocalRecallWarning::OutOfScope(channels) => {
                         let inputs = channels
                             .iter()
-                            .map(|ch| format!("{:02}", ch + 1))
+                            .map(|&ch| mic_label(&self.snapshot.channels, ch))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        format!("Outside recall scope · CH {inputs}")
+                        format!("Outside recall scope · {inputs}")
                     }
                 })
             };
@@ -420,7 +407,7 @@ impl Render for VocalsView {
         let review = self.review.is_some();
         let summary = format!(
             "{count} scenes  ·  {} mics  ·  Lead {} dB  /  Backing {} dB",
-            setup.singers.len(),
+            setup.inputs.len(),
             setup.lead_db,
             setup.backing_db
         );
@@ -511,5 +498,35 @@ impl Render for VocalsView {
             .gap_3()
             .child(panels)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vocal_labels_follow_input_metadata_even_with_duplicate_or_missing_names() {
+        let mut channels = vec![ChannelSummary {
+            group: 1,
+            channel: 2,
+            name: "Group".into(),
+        }];
+        assert_eq!(mic_label(&channels, 2), "CH 03");
+        for channel in [2, 3] {
+            channels.push(ChannelSummary {
+                group: 0,
+                channel,
+                name: "  Vox  ".into(),
+            });
+        }
+        assert_eq!(mic_label(&channels, 2), "CH 03  Vox");
+        assert_eq!(mic_label(&channels, 3), "CH 04  Vox");
+        channels[1].name = "Tenor".into();
+        channels[2].name = "  ".into();
+        assert_eq!(mic_label(&channels, 2), "CH 03  Tenor");
+        assert_eq!(mic_label(&channels, 3), "CH 04");
+        channels.clear();
+        assert_eq!(mic_label(&channels, 2), "CH 03");
     }
 }
