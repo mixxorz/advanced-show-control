@@ -6,7 +6,7 @@ use crate::projector::{AppConnectionState, projection_channel};
 use crate::runtime::events::AppEventBus;
 use crate::updates::{UpdateState, UpdatesCommand};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{px, size};
+use gpui_kit::{point, px, size};
 
 #[gpui_kit::test]
 fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::TestAppContext) {
@@ -136,7 +136,11 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         assert!(hit.size.width >= px(32.) && hit.size.height >= px(32.));
         assert!(w.find("session-menu").bounds().right() <= hit.left());
         assert!(hit.right() < w.find("tab-Scenes").bounds().left());
-        w.click("update-icon", cx);
+        let dot = w.find("update-dot").bounds();
+        assert_eq!(dot.size, size(px(6.), px(6.)));
+        assert_eq!(dot.center(), hit.center());
+        // The full button accepts a click well outside the visible dot.
+        w.click_at("update-icon", point(px(5.), px(16.)), cx);
     });
     assert_eq!(scenes_bounds(cx), initial_tab);
     frame(cx, |w, cx| {
@@ -169,6 +173,7 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
             w.find("update-icon").label(),
             Some("Ready to install. Open Software Updates")
         );
+        assert_eq!(w.find("update-dot").bounds().size, size(px(6.), px(6.)));
         w.click("update-icon", cx);
     });
     frame(cx, |w, cx| {

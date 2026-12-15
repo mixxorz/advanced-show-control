@@ -172,7 +172,7 @@ Stable checks use the latest GitHub release's download endpoint. Nightly checks 
 GitHub source and the platform-specific nightly channel. Disabling nightlies waits for a newer
 stable build rather than automatically downgrading the installed app.
 
-The session and macOS menus, Settings and the update icon open one GPUI dialog. The icon appears
+The session and macOS menus, Settings and the orange dot open one GPUI dialog. The dot appears
 for Available and Ready and opens the dialog directly. Background checks never open it or push
 notifications. The worker reports Velopack percentages through the owner and projector. The dialog
 shows indeterminate progress when no percentage is available. Dismissal leaves the owner running.

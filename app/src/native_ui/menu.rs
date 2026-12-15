@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName,
+    ActiveTheme as _, Disableable as _, IconName,
     button::{Button, ButtonVariants as _},
     menu::PopupMenu,
     popover::Popover,
@@ -14,7 +14,7 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
-use super::theme::{CONSOLE_LINE_STRONG, CONSOLE_MUTED};
+use super::theme::{ACCENT_ORANGE, CONSOLE_LINE_STRONG};
 use crate::updates::UpdateStatus;
 
 pub const MENU_NEW_SHORTCUT: &str = if cfg!(target_os = "macos") {
@@ -83,22 +83,25 @@ pub(super) fn update_icon(
     action_context: FocusHandle,
     disabled: bool,
 ) -> Option<impl IntoElement> {
-    let (label, icon) = match status {
-        UpdateStatus::Available => (
-            "Update available",
-            Icon::default().data(include_bytes!("../../assets/icons/update.svg")),
-        ),
-        UpdateStatus::Ready => ("Ready to install", Icon::new(IconName::CircleCheck)),
+    let label = match status {
+        UpdateStatus::Available => "Update available",
+        UpdateStatus::Ready => "Ready to install",
         _ => return None,
     };
     Some(
         Button::new("update-icon")
             .ghost()
-            .icon(icon)
             .size_8()
+            .child(
+                div()
+                    .id("update-dot")
+                    .test_support()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(ACCENT_ORANGE)),
+            )
             .accessibility_label(format!("{label}. Open Software Updates"))
             .tooltip(label)
-            .text_color(rgb(CONSOLE_MUTED))
             .disabled(disabled)
             .on_click(move |_, window, cx| {
                 action_context.dispatch_action(&SoftwareUpdates, window, cx);

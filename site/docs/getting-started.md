@@ -10,9 +10,9 @@ On Windows, run the x64 **MSI installer** for a per-user installation and Start-
 
 ### Software updates
 
-Open **Software Updates…** in the session menu or go to **Settings → Updates**. Automatic checks are on by default. When a newer build is available, a small down arrow appears beside the session menu. Hover to see **Update available** or click once to open the same window.
+Open **Software Updates…** in the session menu or go to **Settings → Updates**. Automatic checks are on by default. When a newer build is available, a small orange dot appears beside the session menu. Hover to see **Update available** or click once to open the same window.
 
-Choose **What’s New** to read the release notes. **Download Update** shows progress and leaves installation up to you. Choose **Later** to keep working, then click the checkmark beside the session menu to return during the same app run. Hovering over it shows **Ready to install**. Quitting normally won’t install the download.
+Choose **What’s New** to read the release notes. **Download Update** shows progress and leaves installation up to you. Choose **Later** to keep working, then click the same dot to return during the same app run. Hover over the dot to see **Ready to install**. Quitting normally won’t install the download.
 
 When you’re ready to stop ASC, choose **Install & Restart** and confirm. If the session has unsaved changes, choose **Save**, **Don’t Save**, or **Cancel**. ASC must disconnect from LV1 before it restarts.
 
