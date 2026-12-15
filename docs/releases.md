@@ -36,6 +36,12 @@ This avoids Velopack's GitHub source limit of ten recent releases, which could o
 stable release behind frequent nightlies. Nightly checks use the GitHub source with prereleases
 included and an explicit platform-nightly channel.
 
+For a tagged release, staging fills an empty Velopack `NotesMarkdown` field with the GitHub release
+URL for the validated release ID. The updater recognizes only this repository’s canonical release
+links matching the selected channel. Older feeds show the numeric build and link to the latest
+stable release or the releases list for nightlies. The executable’s embedded release ID identifies
+the installed build independently of the selected channel.
+
 GitHub release publication is the update distribution step. No separate update server or embedded
 GitHub token is required. An older release without Velopack feeds cannot supply updates.
 
@@ -45,7 +51,12 @@ GitHub token is required. An older release without Velopack feeds cannot supply 
 - **Include nightly updates** defaults off.
 - Manual checks remain available when automatic checks are off.
 - Checks never download, and downloads never install.
-- **Software Updates…** offers download, then a separate **Update and restart** confirmation.
+- **Check for Updates** in the session or macOS app menu, Settings and the orange dot open the same dialog.
+  The command checks again after an error or an up-to-date result. It preserves an existing offer,
+  active download or ready update.
+  Background checks never open it or show a notification over the controls.
+- **Download Update** reports Velopack progress. Only a verified download offers **Install & Restart**.
+  Choosing **Later** leaves the download available during this run. Restart requires separate confirmation.
 - Restart uses Save / Don't Save / Cancel, disconnects LV1, and holds the session workflow busy before
   handing installation to Velopack. A cancelled or failed save never starts installation.
 - Startup auto-apply is disabled. Ordinary Quit does not install downloaded packages.

@@ -20,6 +20,29 @@ fn release_routes_are_explicit_and_stable_bypasses_github_listing() {
     assert_eq!(release_route(true, "win-x64").channel, "win-x64-nightly");
 }
 
+#[test]
+fn only_canonical_asc_release_links_on_the_selected_channel_supply_display_tags() {
+    let stable = "https://github.com/mixxorz/advanced-show-control/releases/tag/v12";
+    let nightly =
+        "https://github.com/mixxorz/advanced-show-control/releases/tag/nightly-2026-12-13";
+    assert_eq!(backend::release_tag(stable, false), Some("v12"));
+    assert_eq!(
+        backend::release_tag(nightly, true),
+        Some("nightly-2026-12-13")
+    );
+    assert_eq!(backend::release_tag(nightly, false), None);
+    assert_eq!(backend::release_tag(stable, true), None);
+    assert_eq!(
+        backend::release_tag(&format!("{stable}/other"), false),
+        None
+    );
+    assert_eq!(
+        backend::release_tag("https://example.com/tag/v12", false),
+        None
+    );
+    assert_eq!(backend::release_tag("", false), None);
+}
+
 struct CheckRequest {
     nightly: bool,
     network: bool,
@@ -47,7 +70,11 @@ impl Candidate for FakeCandidate {
     fn version(&self) -> String {
         "2026.601.1200".into()
     }
-    fn download(&self) -> Result<UpdateInstallPlan, String> {
+    fn download(
+        &self,
+        progress: std::sync::mpsc::Sender<i16>,
+    ) -> Result<UpdateInstallPlan, String> {
+        progress.send(42).unwrap();
         let (reply, response) = std::sync::mpsc::channel();
         self.downloads.send(reply).unwrap();
         response.recv().unwrap();
@@ -98,6 +125,7 @@ async fn request(
 fn checked(candidate: Option<Arc<dyn Candidate>>) -> Checked {
     Checked {
         current: "2026.601.1100".into(),
+        release_tag: candidate.as_ref().map(|_| "v12".into()),
         candidate,
     }
 }
@@ -137,9 +165,26 @@ async fn disabled_automatic_checks_still_allow_manual_check_and_download_never_i
         .send(UpdatesCommand::Download { reply })
         .await
         .unwrap();
-    download_requests.recv().await.unwrap().send(()).unwrap();
+    let download = download_requests.recv().await.unwrap();
+    status(&bus, UpdateStatus::Downloading).await;
+    let mut state = bus.state();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        state.wait_for(|s| s.updates.download_percent == Some(42)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.borrow().updates.status, UpdateStatus::Downloading);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    download.send(()).unwrap();
     response.await.unwrap().unwrap();
     status(&bus, UpdateStatus::Ready).await;
+    assert_eq!(state.borrow().updates.download_percent, None);
+    assert_eq!(
+        state.borrow().updates.available_release.as_deref(),
+        Some("v12")
+    );
     assert_eq!(launches.load(Ordering::SeqCst), 0);
     let (reply, response) = oneshot::channel();
     handle
@@ -204,6 +249,7 @@ async fn channel_change_rejects_pending_check_and_discards_late_completion() {
             ));
             assert_eq!(state.error, None);
             assert_eq!(state.available_version, None);
+            assert_eq!(state.download_percent, None);
         }
     }
     let (reply, response) = oneshot::channel();
@@ -260,6 +306,7 @@ async fn channel_change_discards_download_and_staged_install_intent() {
             ));
             assert_eq!(state.error, None);
             assert_eq!(state.available_version, None);
+            assert_eq!(state.download_percent, None);
         }
     }
     let (reply, response) = oneshot::channel();
@@ -361,14 +408,15 @@ async fn changing_channel_clears_an_already_downloaded_plan() {
         .unwrap();
     assert!(response.await.unwrap().is_err());
     assert_eq!(bus.state().borrow().updates.available_version, None);
+    assert_eq!(bus.state().borrow().updates.available_release, None);
     assert_eq!(launches.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn network_failure_projects_installed_version_and_error() {
+async fn network_failure_projects_installed_version_and_manual_retry_clears_error() {
     let bus = AppEventBus::default();
     let (checks, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let (_handle, task) = actor::build(bus.clone(), Arc::new(FakeBackend(checks)));
+    let (handle, task) = actor::build(bus.clone(), Arc::new(FakeBackend(checks)));
     task.spawn();
     request(&mut requests)
         .await
@@ -389,6 +437,16 @@ async fn network_failure_projects_installed_version_and_error() {
         state.borrow().updates.error.as_deref(),
         Some("Could not check for updates: network unavailable.")
     );
+
+    let (reply, response) = oneshot::channel();
+    handle.send(UpdatesCommand::Check { reply }).await.unwrap();
+    let retry = request(&mut requests).await;
+    assert!(retry.network);
+    status(&bus, UpdateStatus::Checking).await;
+    assert_eq!(state.borrow().updates.error, None);
+    retry.reply.send(Ok(checked(None))).ok().unwrap();
+    response.await.unwrap().unwrap();
+    status(&bus, UpdateStatus::UpToDate).await;
 }
 
 #[tokio::test]

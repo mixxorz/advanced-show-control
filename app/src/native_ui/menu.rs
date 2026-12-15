@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     menu::PopupMenu,
     popover::Popover,
 };
@@ -14,7 +14,10 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
-use super::theme::{CONSOLE_LINE, CONSOLE_LINE_STRONG};
+use super::theme::{ACCENT_ORANGE, CONSOLE_LINE, CONSOLE_LINE_STRONG};
+use crate::updates::UpdateStatus;
+
+const CHECK_FOR_UPDATES: &str = "Check for Updates";
 
 pub const MENU_NEW_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "cmd-n"
@@ -77,6 +80,48 @@ pub fn install(cx: &mut App) {
     }
 }
 
+pub(super) fn update_badge(
+    status: &UpdateStatus,
+    action_context: FocusHandle,
+    disabled: bool,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let label = match status {
+        UpdateStatus::Available => "Update available",
+        UpdateStatus::Ready => "Ready to install",
+        _ => return None,
+    };
+    // Only the upper-right corner intercepts clicks. The three menu lines and
+    // the rest of the Session button still open the menu.
+    Some(
+        div().absolute().top_0().right_0().size_6().occlude().child(
+            Button::new("update-icon")
+                .custom(ButtonCustomVariant::new(cx))
+                .size_6()
+                .p_0()
+                .border_0()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .id("update-dot")
+                        .test_support()
+                        .absolute()
+                        .left_0()
+                        .top(px(14.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(ACCENT_ORANGE)),
+                )
+                .accessibility_label(format!("{label}. Open Software Updates"))
+                .tooltip(label)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    action_context.dispatch_action(&SoftwareUpdates, window, cx);
+                }),
+        ),
+    )
+}
+
 pub fn session_menu_button(
     action_context: FocusHandle,
     disabled: bool,
@@ -86,7 +131,8 @@ pub fn session_menu_button(
         .ghost()
         .accessibility_label("Session menu")
         .icon(IconName::Menu)
-        .size(px(50.))
+        .h(px(50.))
+        .w(px(60.))
         .border_0()
         .border_r_1()
         .border_color(rgb(CONSOLE_LINE))
@@ -146,7 +192,7 @@ impl RenderOnce for SessionMenuPopover {
                                 .menu("Save Session", Box::new(SaveShow))
                                 .menu("Save Session As…", Box::new(SaveShowAs))
                                 .separator()
-                                .menu("Software Updates…", Box::new(SoftwareUpdates))
+                                .menu(CHECK_FOR_UPDATES, Box::new(SoftwareUpdates))
                                 .menu("Quit", Box::new(Quit))
                         });
                         menu_state
@@ -185,7 +231,7 @@ impl RenderOnce for SessionMenuPopover {
 fn application_menu() -> Menu {
     Menu::new("Advanced Show Control").items([
         MenuItem::action("About Advanced Show Control", About),
-        MenuItem::action("Software Updates…", SoftwareUpdates),
+        MenuItem::action(CHECK_FOR_UPDATES, SoftwareUpdates),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),
@@ -270,7 +316,7 @@ mod tests {
             );
             assert_eq!(
                 window.within("popup-menu").find(7usize).label().as_deref(),
-                Some("Software Updates…")
+                Some("Check for Updates")
             );
             assert_eq!(
                 window.within("popup-menu").find(8usize).label().as_deref(),
@@ -309,7 +355,7 @@ mod tests {
             action_names,
             [
                 "About Advanced Show Control",
-                "Software Updates…",
+                "Check for Updates",
                 "Hide Advanced Show Control",
                 "Hide Others",
                 "Quit Advanced Show Control",

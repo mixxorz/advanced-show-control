@@ -1,3 +1,6 @@
+mod software_updates;
+use software_updates::UpdateRequest;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -103,6 +106,7 @@ pub struct AppRoot {
     ordinary_save: Cell<OrdinarySave>,
     session_guard: RefCell<SessionGuard>,
     update_restart: RefCell<UpdateRestart>,
+    update_request: Rc<RefCell<UpdateRequest>>,
 }
 
 impl AppRoot {
@@ -199,6 +203,7 @@ impl AppRoot {
             ordinary_save: Cell::new(OrdinarySave::Idle),
             session_guard: RefCell::new(session_guard),
             update_restart: RefCell::new(UpdateRestart::Idle),
+            update_request: Default::default(),
         }
     }
 
@@ -242,22 +247,15 @@ impl AppRoot {
                 if !self.presentation.accept_snapshot(snapshot.clone()) {
                     return;
                 }
-                let previous_update_status = self.latest_snapshot.borrow().updates.status.clone();
-                if previous_update_status != snapshot.updates.status {
-                    let message = match snapshot.updates.status {
-                        UpdateStatus::Available => Some(
-                            "An update is available. Open Software Updates in the session menu to download it.",
-                        ),
-                        UpdateStatus::Ready => Some(
-                            "The update is downloaded. Open Software Updates to update and restart.",
-                        ),
-                        UpdateStatus::UpToDate => Some("Advanced Show Control is up to date."),
-                        _ => None,
-                    };
-                    if let Some(message) = message {
-                        window.push_notification(Notification::info(message), cx);
-                    }
+                let previous = self.latest_snapshot.borrow();
+                if previous.updates != snapshot.updates
+                    || previous.settings.include_nightly_updates
+                        != snapshot.settings.include_nightly_updates
+                {
+                    self.update_request.borrow_mut().projected();
+                    cx.notify();
                 }
+                drop(previous);
                 let connection_was_visible = self.connection.borrow().is_visible();
                 self.connection
                     .borrow_mut()
@@ -453,7 +451,14 @@ impl AppRoot {
         if was_connection_command {
             self.connection.borrow_mut().command_error = completed_error.clone();
         }
-        if is_latest_command && let Some(error) = completed_error {
+        let update_command = self
+            .update_request
+            .borrow_mut()
+            .finish(command_id, completed_error.as_deref());
+        if !update_command
+            && is_latest_command
+            && let Some(error) = completed_error
+        {
             window.push_notification(Notification::error(error), cx);
         }
         self.sync_connection_dialog(window, cx);
@@ -841,106 +846,6 @@ impl AppRoot {
         }
     }
 
-    fn on_software_updates(
-        &mut self,
-        _: &SoftwareUpdates,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.action_blocked(window, cx) {
-            return;
-        }
-        let update = self.latest_snapshot.borrow().updates.clone();
-        match update.status {
-            UpdateStatus::Ready => {
-                let version = update
-                    .available_version
-                    .as_deref()
-                    .unwrap_or("the new version");
-                let detail = format!(
-                    "Install {version}? Advanced Show Control will disconnect from LV1, quit, and restart. You will be asked to save any unsaved session changes."
-                );
-                let response = window.prompt(
-                    PromptLevel::Warning,
-                    "Update and restart?",
-                    Some(&detail),
-                    &["Update and restart", "Cancel"],
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    if response.await != Ok(0) {
-                        return;
-                    }
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if !this.action_blocked(window, cx) {
-                            *this.update_restart.borrow_mut() = UpdateRestart::Preparing {
-                                command_id: this.dispatcher.prepare_update_install(),
-                            };
-                        }
-                    });
-                })
-                .detach();
-            }
-            UpdateStatus::Available => {
-                let version = update
-                    .available_version
-                    .as_deref()
-                    .unwrap_or("a new version");
-                let detail = format!(
-                    "Version {version} is available. Downloading will not close the app; installation requires a separate Update and restart confirmation."
-                );
-                let response = window.prompt(
-                    PromptLevel::Info,
-                    "Update available",
-                    Some(&detail),
-                    &["Download update", "Cancel"],
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    if response.await != Ok(0) {
-                        return;
-                    }
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if !this.action_blocked(window, cx) {
-                            this.dispatcher.dispatch(|commands| async move {
-                                commands.download_update().await
-                            });
-                        }
-                    });
-                })
-                .detach();
-            }
-            UpdateStatus::Checking | UpdateStatus::Downloading => {
-                let detail = if update.status == UpdateStatus::Checking {
-                    "Checking for updates…"
-                } else {
-                    "Downloading the update. You can continue using the app."
-                };
-                let _response = window.prompt(
-                    PromptLevel::Info,
-                    "Software Updates",
-                    Some(detail),
-                    &["OK"],
-                    cx,
-                );
-            }
-            UpdateStatus::Unavailable => {
-                let detail = update.error.as_deref().unwrap_or("Updates are unavailable in this copy of Advanced Show Control. Install the latest release from GitHub to enable updates.");
-                let _response = window.prompt(
-                    PromptLevel::Info,
-                    "Software Updates",
-                    Some(detail),
-                    &["OK"],
-                    cx,
-                );
-            }
-            _ => {
-                self.dispatcher
-                    .dispatch(|commands| async move { commands.check_for_updates().await });
-            }
-        }
-    }
-
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
         if !self.action_blocked(window, cx) {
             let _response = window.prompt(
@@ -1270,3 +1175,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod update_tests;

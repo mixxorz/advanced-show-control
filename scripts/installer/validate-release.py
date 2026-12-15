@@ -142,7 +142,15 @@ def validate_and_stage(directory, platform, release_id, version, stage=None):
             shutil.rmtree(stage)
         stage.mkdir(parents=True)
         for source, destination in publish.items():
-            shutil.copyfile(directory / source, stage / destination)
+            if source == feed_name and release_id != "local":
+                # The feed's numeric build version cannot identify a GitHub tag. Supply the
+                # exact notes link while both the release ID and package have been validated.
+                for asset in feed["Assets"]:
+                    if not asset.get("NotesMarkdown"):
+                        asset["NotesMarkdown"] = f"https://github.com/mixxorz/advanced-show-control/releases/tag/{release_id}"
+                (stage / destination).write_text(json.dumps(feed), encoding="utf-8")
+            else:
+                shutil.copyfile(directory / source, stage / destination)
     return list(publish.values())
 
 

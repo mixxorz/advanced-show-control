@@ -13,7 +13,7 @@ use crate::cue_lists::CueRecallResult;
 use crate::lv1::TcpConnectProbeResult;
 use crate::projector::{AppViewState, ProjectionSubscription};
 use crate::runtime::errors::AppCommandError;
-use crate::show::ShowSessionState;
+use crate::show::{ShowCommandResult, ShowSessionState};
 use crate::updates::UpdateInstallPlan;
 
 #[derive(Debug)]
@@ -258,7 +258,7 @@ impl CommandDispatcher {
         let ui_events = self.ui_events.clone();
         let _ = ui_events.send(UiEvent::CommandStarted { command_id });
         self.runtime.spawn(async move {
-            let result = commands.disconnect_lv1().await.map(|_| plan);
+            let result = verify_update_disconnect(commands.disconnect_lv1().await).map(|()| plan);
             let _ = ui_events.send(UiEvent::UpdateShutdownPrepared { command_id, result });
         });
         command_id
@@ -374,6 +374,16 @@ impl CommandDispatcher {
     }
 }
 
+// Lifecycle returns Ok(changed: false) when a newer LV1 runtime superseded this request.
+fn verify_update_disconnect(result: Result<ShowCommandResult, String>) -> Result<(), String> {
+    if !result?.changed {
+        return Err(
+            "The LV1 connection changed. The update was cancelled. Please try again.".into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn ui_event_channel() -> (
     mpsc::UnboundedSender<UiEvent>,
     mpsc::UnboundedReceiver<UiEvent>,
@@ -390,6 +400,16 @@ mod tests {
     use crate::runtime::events::AppEventBus;
     use crate::settings::SettingsCommand;
     use crate::show::build_show_actor;
+
+    #[test]
+    fn update_restart_requires_an_accepted_disconnect() {
+        assert!(verify_update_disconnect(Ok(ShowCommandResult { changed: true })).is_ok());
+        assert!(verify_update_disconnect(Ok(ShowCommandResult { changed: false })).is_err());
+        assert_eq!(
+            verify_update_disconnect(Err("Disconnect failed".into())),
+            Err("Disconnect failed".into())
+        );
+    }
 
     #[tokio::test]
     async fn preflight_orders_prior_edits_and_blocks_new_edits_and_go() {

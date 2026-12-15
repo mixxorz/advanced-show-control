@@ -10,6 +10,7 @@ pub(super) enum BackendError {
 }
 pub(super) struct Checked {
     pub current: String,
+    pub release_tag: Option<String>,
     pub candidate: Option<Arc<dyn Candidate>>,
 }
 pub(super) trait Backend: Send + Sync {
@@ -17,7 +18,8 @@ pub(super) trait Backend: Send + Sync {
 }
 pub(super) trait Candidate: Send + Sync {
     fn version(&self) -> String;
-    fn download(&self) -> Result<UpdateInstallPlan, String>;
+    fn download(&self, progress: std::sync::mpsc::Sender<i16>)
+    -> Result<UpdateInstallPlan, String>;
 }
 pub(super) struct VelopackBackend;
 struct VelopackCandidate {
@@ -59,6 +61,7 @@ impl Backend for VelopackBackend {
             _ => BackendError::Failed(format!("Could not initialize updates: {error}")),
         })?;
         let current = manager.get_current_version_as_string();
+        let mut tag = None;
         let candidate = if network {
             match manager
                 .check_for_updates()
@@ -66,11 +69,14 @@ impl Backend for VelopackBackend {
                     reason: format!("Could not check for updates: {error}"),
                     current: current.clone(),
                 })? {
-                UpdateCheck::UpdateAvailable(info) => Some(Arc::new(VelopackCandidate {
-                    manager,
-                    info: *info,
-                })
-                    as Arc<dyn Candidate>),
+                UpdateCheck::UpdateAvailable(info) => {
+                    tag = release_tag(&info.TargetFullRelease.NotesMarkdown, nightly)
+                        .map(str::to_owned);
+                    Some(Arc::new(VelopackCandidate {
+                        manager,
+                        info: *info,
+                    }) as Arc<dyn Candidate>)
+                }
                 UpdateCheck::NoUpdateAvailable => None,
                 UpdateCheck::RemoteIsEmpty => {
                     return Err(BackendError::InstalledFailure {
@@ -82,16 +88,23 @@ impl Backend for VelopackBackend {
         } else {
             None
         };
-        Ok(Checked { current, candidate })
+        Ok(Checked {
+            current,
+            candidate,
+            release_tag: tag,
+        })
     }
 }
 impl Candidate for VelopackCandidate {
     fn version(&self) -> String {
         self.info.TargetFullRelease.Version.clone()
     }
-    fn download(&self) -> Result<UpdateInstallPlan, String> {
+    fn download(
+        &self,
+        progress: std::sync::mpsc::Sender<i16>,
+    ) -> Result<UpdateInstallPlan, String> {
         self.manager
-            .download_updates(&self.info, None)
+            .download_updates(&self.info, Some(progress))
             .map_err(|error| format!("Could not download the update: {error}"))?;
         let manager = self.manager.clone();
         let info = self.info.clone();
@@ -104,4 +117,19 @@ impl Candidate for VelopackCandidate {
             }),
         })
     }
+}
+
+// Older feeds may have no notes. Never use arbitrary feed text as a URL or release name.
+pub(super) fn release_tag(notes: &str, nightly: bool) -> Option<&str> {
+    let tag = notes
+        .strip_prefix(super::RELEASES_URL)?
+        .strip_prefix("/tag/")?;
+    let valid = if nightly {
+        let date = tag.strip_prefix("nightly-")?;
+        date.len() == 10 && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+    } else {
+        let number = tag.strip_prefix('v')?;
+        !number.is_empty() && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit())
+    };
+    valid.then_some(tag)
 }

@@ -8,7 +8,15 @@ Download the appropriate installer or archive from the [latest Advanced Show Con
 
 On Windows, run the x64 **MSI installer** for a per-user installation and Start-menu shortcut. A setup executable and portable ZIP are also available. On macOS, extract the universal ZIP archive, move **Advanced Show Control.app** to Applications, and open it.
 
-New installations support in-app updates. In **Settings**, automatic checks are on and nightly updates are off by default. Open **Software Updates…** in the session menu to download an update, then confirm **Update and restart** when you are ready to stop ASC. Unsaved changes still offer Save, Don’t Save, and Cancel. Checks never install updates silently.
+### Software updates
+
+Open **Check for Updates** in the session menu or go to **Settings → Updates**. Automatic checks are on by default. When a newer build is available, a small orange dot appears on the upper-right corner of the session menu icon. Hover over the dot to see **Update available** or click it once to open the same window. Clicking the three lines still opens the session menu.
+
+Choose **What’s New** to read the release notes. **Download Update** shows progress and leaves installation up to you. Choose **Later** to keep working, then click the same dot to return during the same app run. Hover over the dot to see **Ready to install**. Quitting normally won’t install the download.
+
+When you’re ready to stop ASC, choose **Install & Restart** and confirm. If the session has unsaved changes, choose **Save**, **Don’t Save**, or **Cancel**. ASC must disconnect from LV1 before it restarts.
+
+**Stable** is the default channel. If you turn off **Include nightly updates** while running a nightly build, ASC waits for a newer stable release.
 
 If your copy does not support in-app updates, install the latest release once to enable them. Existing settings retain their app-data location. Keep show files outside the installation directory, which is replaced during updates.
 

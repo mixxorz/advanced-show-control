@@ -16,7 +16,7 @@ use crate::settings::TimeDisplayFormat;
 use super::button::bordered_button;
 use super::cues::{CueListsView, displayed_next_cue_entry_id};
 use super::logs::LogsView;
-use super::menu::session_menu_button;
+use super::menu::{session_menu_button, update_badge};
 use super::scenes::ScenesView;
 use super::settings_view::SettingsView;
 use super::state::GoSubmissionGuard;
@@ -191,13 +191,20 @@ impl AppShell {
         cx.notify();
     }
 
-    fn tab(&self, tab: MainTab, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab(
+        &self,
+        tab: MainTab,
+        label: &'static str,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self.active_tab == tab;
         BaseButton::new(format!("tab-{label}"))
             .accessibility_label(format!("{label} tab"))
             .selected(active)
             .disabled(self.modal_open(cx) || self.session_menu == SessionMenuVisibility::Open)
             .px_5()
+            .when(compact, |tab| tab.px_3())
             .py_4()
             .border_b_2()
             .border_color(rgb(if active {
@@ -235,7 +242,7 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (connection_label, connection_color, connection_label_color) =
             connection_presentation(&self.snapshot.connection);
         let console_name = console_display_name(
@@ -249,6 +256,13 @@ impl Render for AppShell {
         let trigger_disabled = self.modal_open(cx) || self.shortcut_capture_active(cx);
         let actions_blocked = trigger_disabled || self.session_menu == SessionMenuVisibility::Open;
         let lockout_dispatcher = self.dispatcher.clone();
+        let update = update_badge(
+            &self.snapshot.updates.status,
+            self.action_context.clone(),
+            actions_blocked,
+            cx,
+        );
+        let compact_tabs = window.viewport_size().width < px(1024.);
 
         div()
             .size_full()
@@ -268,29 +282,47 @@ impl Render for AppShell {
                     .border_color(rgb(CONSOLE_LINE))
                     .bg(rgb(CONSOLE_CHROME))
                     .child(
-                        div().flex().flex_1().items_stretch().children([
-                            session_menu_button(self.action_context.clone(), trigger_disabled, {
-                                let entity = cx.entity();
-                                move |open, _, cx| {
-                                    entity.update(cx, |shell, cx| {
-                                        shell.session_menu = if *open {
-                                            SessionMenuVisibility::Open
-                                        } else {
-                                            SessionMenuVisibility::Closed
-                                        };
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .into_any_element(),
-                            self.tab(MainTab::Scenes, "Scenes", cx).into_any_element(),
-                            self.tab(MainTab::CueLists, "Cue Lists", cx)
-                                .into_any_element(),
-                            self.tab(MainTab::Vocals, "Vocals", cx).into_any_element(),
-                            self.tab(MainTab::Logs, "Logs", cx).into_any_element(),
-                            self.tab(MainTab::Settings, "Settings", cx)
-                                .into_any_element(),
-                        ]),
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_stretch()
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(session_menu_button(
+                                        self.action_context.clone(),
+                                        trigger_disabled,
+                                        {
+                                            let entity = cx.entity();
+                                            move |open, _, cx| {
+                                                entity.update(cx, |shell, cx| {
+                                                    shell.session_menu = if *open {
+                                                        SessionMenuVisibility::Open
+                                                    } else {
+                                                        SessionMenuVisibility::Closed
+                                                    };
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    ))
+                                    .children(update),
+                            )
+                            .children(
+                                [
+                                    (MainTab::Scenes, "Scenes"),
+                                    (MainTab::CueLists, "Cue Lists"),
+                                    (MainTab::Vocals, "Vocals"),
+                                    (MainTab::Logs, "Logs"),
+                                    (MainTab::Settings, "Settings"),
+                                ]
+                                .map(|(tab, label)| {
+                                    self.tab(tab, label, compact_tabs, cx).into_any_element()
+                                }),
+                            ),
                     )
                     .child(
                         div()
