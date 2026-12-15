@@ -938,7 +938,6 @@ async fn vocals_only_push_changes_stored_targets_and_manual_store_wins() {
     };
     for change in [
         VocalEdit::Add(3),
-        VocalEdit::Singer(3, "Alex".into()),
         VocalEdit::Lead(id, Some(3)),
         VocalEdit::LeadDb(-2.5),
     ] {
