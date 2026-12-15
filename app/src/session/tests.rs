@@ -385,6 +385,90 @@ async fn inline_cue_mutations_publish_only_real_edits_and_preserve_cued_identity
 }
 
 #[tokio::test]
+async fn only_an_authoritative_list_prunes_unused_scenes_and_repeated_lists_are_clean() {
+    use crate::lv1::{Lv1Event, SceneListEntry};
+    use crate::scenes::{ScenesEvent, align_scene_configs};
+
+    let session = Session::new().await;
+    let entries: Vec<_> = ["Empty", "Cued", "Lead", "Other list", "Old empty"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| SceneListEntry {
+            index: index as i32,
+            name: name.into(),
+        })
+        .collect();
+    let mut document = session.snapshot().await;
+    document.scenes.scene_configs = align_scene_configs(vec![], &entries);
+    let configs = &mut document.scenes.scene_configs;
+    configs[4].scene_index = None;
+    let active = configs[1].internal_scene_id;
+    let inactive = configs[3].internal_scene_id;
+    document.scenes.selected_scene_internal_id = Some(configs[0].internal_scene_id);
+    document.scenes.vocals.inputs.insert(0, "Singer".into());
+    document
+        .scenes
+        .vocals
+        .leads
+        .insert(configs[2].internal_scene_id, 0);
+    let (_, response) = session.replace(document, 0).await;
+    response.await.unwrap().unwrap();
+    session.cue(inactive).await;
+    session.cue(active).await;
+    let original = session.snapshot().await;
+
+    let notify = |event| async {
+        let mut events = session.events.subscribe();
+        session.events.publish_lv1(0, event);
+        loop {
+            if let AppEvent::Scenes {
+                event:
+                    ScenesEvent::StateChanged {
+                        persisted_scene_edit,
+                        ..
+                    },
+                ..
+            } = events.recv().await.unwrap()
+            {
+                return persisted_scene_edit;
+            }
+        }
+    };
+    assert!(
+        !notify(Lv1Event::Disconnected {
+            reason: "test".into()
+        })
+        .await
+    );
+    assert_eq!(session.snapshot().await, original);
+    let (reply, response) = oneshot::channel();
+    session
+        .scenes
+        .send(ScenesCommand::RuntimePeersReady {
+            generation: 0,
+            initial_scene_list: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    response.await.unwrap().unwrap();
+    assert_eq!(session.snapshot().await, original);
+
+    assert!(notify(Lv1Event::SceneListChanged(vec![])).await);
+    let mut expected = original;
+    expected.scenes.selected_scene_internal_id = None;
+    expected.scenes.scene_configs = expected.scenes.scene_configs[1..4].to_vec();
+    for scene in &mut expected.scenes.scene_configs {
+        scene.scene_index = None;
+    }
+    assert_eq!(session.snapshot().await, expected);
+    assert!(!notify(Lv1Event::SceneListChanged(vec![])).await);
+    assert_eq!(session.snapshot().await, expected);
+    assert!(session.recalls.is_empty());
+    assert!(session.fade_commands.is_empty());
+}
+
+#[tokio::test]
 async fn deleting_a_scene_reconciles_its_cue_before_the_next_document_read() {
     let capture = crate::test_support::TracingCapture::new();
     let _guard = capture.install();

@@ -395,19 +395,11 @@ async fn run_scenes_actor(task: ScenesTask) {
                                         cached_scene_list = Some(scene_list);
                                         true
                                     }
-                                    SceneLibraryStatus::AwaitingSceneList => {
+                                    SceneLibraryStatus::AwaitingSceneList | SceneLibraryStatus::Ready => {
                                         scene_library_status = SceneLibraryStatus::Ready;
                                         apply_scene_list(
                                             &mut recall_state,
-                                            &event_bus,
-                                            active_generation,
-                                            scene_list,
-                                        );
-                                        false
-                                    }
-                                    SceneLibraryStatus::Ready => {
-                                        apply_scene_list(
-                                            &mut recall_state,
+                                            cues.state.lists(),
                                             &event_bus,
                                             active_generation,
                                             scene_list,
@@ -658,6 +650,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                 if dispatch_scenes_command(
                     command,
                     &mut recall_state,
+                    cues.state.lists(),
                     &peers,
                     &event_bus,
                     active_generation,
@@ -706,6 +699,7 @@ async fn run_scenes_actor(task: ScenesTask) {
                 {
                     apply_scene_list(
                         &mut recall_state,
+                        cues.state.lists(),
                         &event_bus,
                         active_generation,
                         scene_list,
@@ -968,6 +962,7 @@ fn commit_session_replacement(
 async fn dispatch_scenes_command(
     command: ScenesCommand,
     recall_state: &mut ScenesState,
+    cue_lists: &[crate::cue_lists::CueList],
     peers: &ScenesPeers,
     event_bus: &AppEventBus,
     generation: u64,
@@ -1000,7 +995,13 @@ async fn dispatch_scenes_command(
                     }
                     let scene_list = cached_scene_list.take().or(initial_scene_list);
                     if let Some(scene_list) = scene_list {
-                        apply_scene_list(recall_state, event_bus, generation, scene_list);
+                        apply_scene_list(
+                            recall_state,
+                            cue_lists,
+                            event_bus,
+                            generation,
+                            scene_list,
+                        );
                         *scene_library_status = SceneLibraryStatus::Ready;
                     } else {
                         *scene_library_status = SceneLibraryStatus::AwaitingSceneList;
@@ -1802,6 +1803,7 @@ fn drain_retained_events(events: &mut tokio::sync::broadcast::Receiver<AppEvent>
 
 fn apply_scene_list(
     recall_state: &mut ScenesState,
+    cue_lists: &[crate::cue_lists::CueList],
     event_bus: &AppEventBus,
     generation: u64,
     scene_list: Vec<crate::lv1::SceneListEntry>,
@@ -1810,6 +1812,7 @@ fn apply_scene_list(
     let changed = recall_state.observe_and_align_scene_list(
         generation,
         scene_list.clone(),
+        cue_lists,
         tokio::time::Instant::now(),
     );
     if changed {

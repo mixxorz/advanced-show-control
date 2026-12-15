@@ -12,7 +12,7 @@ A scene fade cannot start while LV1 is disconnected or connecting. The top bar s
 
 ## Scene is unlinked
 
-An unlinked scene fade setting shows `---`; **Store** and **Recall** are unavailable. Select the intended LV1 scene in **LV1 Scene**, select **Link to scene**, then compare its number and name. See [Link A Missing Scene](scenes.md#link-a-missing-scene).
+An unlinked scene fade setting shows `---` and disables **Store** and **Recall**. Search by LV1 scene number or name. Verify both before selecting the result and choosing **Link to scene**. See [Link A Missing Scene](scenes.md#link-a-missing-scene).
 
 ## Recall is disabled or does not fade
 
@@ -26,7 +26,7 @@ If **GO** is enabled but the setting is unlinked, the recall is refused and the 
 
 ## Cue displays Missing scene
 
-**Missing scene** and `---` mean the cue points to its original scene fade setting, which is no longer available. Restore that original setting if possible. Otherwise, use the entry's pencil icon to choose a replacement scene, then cue the entry again. If you need to relink a setting, select it, choose the intended LV1 scene in **LV1 Scene**, and select **Link to scene**. See [Link A Missing Scene](scenes.md#link-a-missing-scene) and [Build A Cue List](cue-lists.md#build-a-cue-list). Until you replace the entry, it cannot supply **Next** for **GO**.
+**Missing scene** and `---` mean the cue points to its original scene fade setting, which is no longer available. Restore that original setting if possible. Otherwise, use the entry's pencil icon to choose a replacement scene, then cue the entry again. To relink an existing fade, select it, find the intended LV1 scene by name or number, then choose **Link to scene**. See [Link A Missing Scene](scenes.md#link-a-missing-scene) and [Build A Cue List](cue-lists.md#build-a-cue-list). Until you replace the entry, it cannot supply **Next** for **GO**.
 
 ## Session cannot be opened or saved
 

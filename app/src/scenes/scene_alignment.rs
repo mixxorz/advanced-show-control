@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::lv1::SceneListEntry;
 use crate::scenes::{SceneConfig, SceneScopeToggles};
@@ -107,6 +107,32 @@ pub(crate) fn align_scene_configs(
     }
     next.extend(unlinked);
     next
+}
+
+/// Run only with an authoritative LV1 list. Match first, then discard unused placeholders
+/// from both this alignment and earlier sessions without disturbing linked defaults.
+pub(crate) fn reconcile_scene_configs(
+    configs: Vec<SceneConfig>,
+    entries: &[SceneListEntry],
+    cue_lists: &[crate::cue_lists::CueList],
+    vocals: &super::VocalSetup,
+) -> Vec<SceneConfig> {
+    let mut aligned = align_scene_configs(configs, entries);
+    let referenced: HashSet<_> = cue_lists
+        .iter()
+        .flat_map(|list| &list.entries)
+        .map(|entry| entry.scene_internal_id)
+        .chain(vocals.leads.keys().copied())
+        .collect();
+    aligned.retain(|scene| {
+        scene.scene_index.is_some()
+            || scene.duration_ms != 0
+            || !scene.channel_configs.is_empty()
+            || !scene.scoped_channels.is_empty()
+            || scene.scope_toggles != SceneScopeToggles::default()
+            || referenced.contains(&scene.internal_scene_id)
+    });
+    aligned
 }
 
 fn unique_name_match_position(
