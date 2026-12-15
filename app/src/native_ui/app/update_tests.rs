@@ -85,11 +85,13 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         .unwrap();
     };
 
-    project(UpdateStatus::Idle, None);
-    frame(cx, |w, cx| {
+    let check_from_menu = |w: &mut Window, cx: &mut gpui_kit::App| {
         w.click("session-menu", cx);
         w.within("popup-menu").click(7usize, cx);
-    });
+    };
+
+    project(UpdateStatus::Idle, None);
+    frame(cx, check_from_menu);
     frame(cx, |w, _| {
         w.find("update-progress");
     });
@@ -114,6 +116,25 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         w.find("check-updates");
         w.click("dismiss-update", cx);
     });
+
+    // A manual check after a previous result or a dismissed error starts a fresh request.
+    for result in [Err("Offline".to_string()), Ok(())] {
+        frame(cx, check_from_menu);
+        frame(cx, |w, _| {
+            w.find("update-progress");
+        });
+        let UpdatesCommand::Check { reply } = requests.try_recv().unwrap() else {
+            panic!("expected a fresh check")
+        };
+        let status = if result.is_err() {
+            UpdateStatus::Error
+        } else {
+            UpdateStatus::UpToDate
+        };
+        reply.send(result).unwrap();
+        project(status, None);
+        frame(cx, |w, cx| w.click("dismiss-update", cx));
+    }
 
     let scenes_bounds = |cx: &mut gpui_kit::TestAppContext| {
         cx.update_window(handle.into(), |_, w, cx| {
@@ -167,6 +188,11 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         w.find("update-progress");
     });
     assert_eq!(scenes_bounds(cx), initial_tab);
+    frame(cx, |w, cx| w.click("dismiss-update", cx));
+    frame(cx, check_from_menu);
+    frame(cx, |w, _| {
+        w.find("update-progress");
+    });
     let UpdatesCommand::Download { reply } = requests.try_recv().unwrap() else {
         panic!("expected download")
     };
@@ -210,4 +236,14 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         assert!(w.try_find("update-icon").is_none());
         w.find("check-updates");
     });
+    frame(cx, |w, cx| w.click("dismiss-update", cx));
+    for status in [UpdateStatus::Available, UpdateStatus::Ready] {
+        project(status, None);
+        frame(cx, check_from_menu);
+        frame(cx, |w, cx| {
+            w.find("release-notes");
+            w.click("dismiss-update", cx);
+        });
+    }
+    assert!(requests.try_recv().is_err());
 }

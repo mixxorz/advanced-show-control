@@ -60,7 +60,7 @@ impl AppRoot {
         let root = cx.weak_entity();
         if matches!(
             latest.borrow().updates.status,
-            UpdateStatus::Idle | UpdateStatus::UpToDate
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error
         ) {
             self.start_update_check(cx);
         }

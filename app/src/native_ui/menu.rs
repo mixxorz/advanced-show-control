@@ -17,6 +17,8 @@ use gpui_kit::{Menu, MenuItem, SystemMenuType};
 use super::theme::{ACCENT_ORANGE, CONSOLE_LINE, CONSOLE_LINE_STRONG};
 use crate::updates::UpdateStatus;
 
+const CHECK_FOR_UPDATES: &str = "Check for Updates";
+
 pub const MENU_NEW_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "cmd-n"
 } else {
@@ -190,7 +192,7 @@ impl RenderOnce for SessionMenuPopover {
                                 .menu("Save Session", Box::new(SaveShow))
                                 .menu("Save Session As…", Box::new(SaveShowAs))
                                 .separator()
-                                .menu("Software Updates…", Box::new(SoftwareUpdates))
+                                .menu(CHECK_FOR_UPDATES, Box::new(SoftwareUpdates))
                                 .menu("Quit", Box::new(Quit))
                         });
                         menu_state
@@ -229,7 +231,7 @@ impl RenderOnce for SessionMenuPopover {
 fn application_menu() -> Menu {
     Menu::new("Advanced Show Control").items([
         MenuItem::action("About Advanced Show Control", About),
-        MenuItem::action("Software Updates…", SoftwareUpdates),
+        MenuItem::action(CHECK_FOR_UPDATES, SoftwareUpdates),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),
@@ -314,7 +316,7 @@ mod tests {
             );
             assert_eq!(
                 window.within("popup-menu").find(7usize).label().as_deref(),
-                Some("Software Updates…")
+                Some("Check for Updates")
             );
             assert_eq!(
                 window.within("popup-menu").find(8usize).label().as_deref(),
@@ -353,7 +355,7 @@ mod tests {
             action_names,
             [
                 "About Advanced Show Control",
-                "Software Updates…",
+                "Check for Updates",
                 "Hide Advanced Show Control",
                 "Hide Others",
                 "Quit Advanced Show Control",
