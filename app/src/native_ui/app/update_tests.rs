@@ -1,0 +1,176 @@
+use super::*;
+use crate::application::ApplicationCommandContext;
+use crate::lifecycle::AppLifecycle;
+use crate::native_ui::{menu, ui_event_channel};
+use crate::projector::{AppConnectionState, projection_channel};
+use crate::runtime::events::AppEventBus;
+use crate::updates::{UpdateState, UpdatesCommand};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{px, size};
+
+#[gpui_kit::test]
+fn software_updates_from_session_settings_and_one_click_chip(cx: &mut gpui_kit::TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let bus = AppEventBus::default();
+    let (show, _task, peers, lockout) = crate::show::build_show_actor(bus.clone());
+    let (settings, _settings) = mpsc::channel(8);
+    let lifecycle = AppLifecycle::new(bus, show.clone(), peers, lockout, settings.clone());
+    let (logs, _) = tokio::sync::broadcast::channel(8);
+    let (updates, mut requests) = mpsc::channel(8);
+    let commands = ApplicationCommandContext::new(lifecycle, show, settings, logs)
+        .with_updates(updates, Default::default());
+    let (events, receiver) = ui_event_channel();
+    let dispatcher = CommandDispatcher::new(runtime.handle().clone(), commands, events.clone());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        menu::install(cx);
+        cx.set_reduce_motion(true);
+    });
+    let handle = cx.open_window(size(px(1180.), px(900.)), |window, cx| {
+        let initial = AppViewState::default();
+        let go = Rc::new(RefCell::new(GoSubmissionGuard::default()));
+        let scenes = cx.new(|cx| ScenesView::new(initial.clone(), dispatcher.clone(), window, cx));
+        let cues = cx.new(|cx| {
+            CueListsView::new(initial.clone(), dispatcher.clone(), go.clone(), window, cx)
+        });
+        let settings = cx.new(|cx| SettingsView::new(initial, dispatcher.clone(), window, cx));
+        let app = cx.new(|cx| {
+            AppRoot::new(
+                dispatcher,
+                projection_channel().1,
+                receiver,
+                scenes,
+                cues,
+                settings,
+                go,
+                window,
+                cx,
+            )
+        });
+        Root::new(app, window, cx)
+    });
+    let mut version = 0;
+    let mut project = |status, percent| {
+        version += 1;
+        let offered = matches!(
+            status,
+            UpdateStatus::Available | UpdateStatus::Downloading | UpdateStatus::Ready
+        );
+        let mut snapshot = AppViewState {
+            state_version: version,
+            connection: AppConnectionState::Connected,
+            ..Default::default()
+        };
+        snapshot.updates = UpdateState {
+            current_version: Some("13.9.46422".into()),
+            available_version: offered.then(|| "13.15.2200".into()),
+            available_release: offered.then(|| "v12".into()),
+            error: (status == UpdateStatus::Error).then(|| "Offline".into()),
+            download_percent: percent,
+            status,
+        };
+        events.send(UiEvent::Snapshot(Box::new(snapshot))).unwrap();
+    };
+    let frame = |cx: &mut gpui_kit::TestAppContext, action: fn(&mut Window, &mut gpui_kit::App)| {
+        runtime.block_on(tokio::task::yield_now());
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            action(window, cx);
+        })
+        .unwrap();
+    };
+
+    project(UpdateStatus::Idle, None);
+    frame(cx, |w, cx| {
+        w.click("session-menu", cx);
+        w.within("popup-menu").click(7usize, cx);
+    });
+    frame(cx, |w, _| {
+        w.find("update-progress");
+    });
+    let UpdatesCommand::Check { reply } = requests.try_recv().unwrap() else {
+        panic!("expected check")
+    };
+    reply.send(Err("Offline".into())).unwrap();
+    project(UpdateStatus::Error, None);
+    frame(cx, |w, cx| {
+        assert!(w.notifications(cx).is_empty());
+        w.click("retry-update", cx);
+    });
+    frame(cx, |w, _| {
+        w.find("update-progress");
+    });
+    let UpdatesCommand::Check { reply } = requests.try_recv().unwrap() else {
+        panic!("expected retry")
+    };
+    reply.send(Ok(())).unwrap();
+    project(UpdateStatus::UpToDate, None);
+    frame(cx, |w, cx| {
+        w.find("check-updates");
+        w.click("dismiss-update", cx);
+    });
+
+    project(UpdateStatus::Available, None);
+    frame(cx, |w, cx| {
+        assert!(!w.has_active_dialog(cx));
+        assert!(w.notifications(cx).is_empty());
+        let chip = w.find("update-chip").bounds();
+        assert!(w.find("session-menu").bounds().right() <= chip.left());
+        assert!(chip.right() <= w.find("tab-Scenes").bounds().left());
+        w.click("update-chip", cx);
+    });
+    frame(cx, |w, cx| {
+        assert!(w.try_find("popup-menu").is_none());
+        w.click("release-notes", cx);
+        w.click("download-update", cx);
+    });
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/mixxorz/advanced-show-control/releases/tag/v12")
+    );
+    project(UpdateStatus::Downloading, Some(42));
+    frame(cx, |w, _| {
+        w.find("update-progress");
+    });
+    let UpdatesCommand::Download { reply } = requests.try_recv().unwrap() else {
+        panic!("expected download")
+    };
+    reply.send(Ok(())).unwrap();
+    project(UpdateStatus::Ready, None);
+    frame(cx, |w, cx| {
+        w.find("install-update");
+        w.click("dismiss-update", cx);
+    });
+    frame(cx, |w, cx| {
+        w.click("update-chip", cx);
+    });
+    frame(cx, |w, cx| {
+        assert!(!w.has_active_prompt());
+        w.click("install-update", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.pending_prompt().unwrap().0, "Update and restart?");
+    cx.simulate_prompt_answer("Cancel");
+    frame(cx, |w, cx| {
+        w.click("dismiss-update", cx);
+        w.click("tab-Settings", cx);
+    });
+    frame(cx, |w, cx| {
+        w.click("settings-updates", cx);
+    });
+    frame(cx, |w, _| {
+        w.find("install-update");
+    });
+    assert!(requests.try_recv().is_err());
+    project(UpdateStatus::Idle, None);
+    frame(cx, |w, _| {
+        assert!(w.try_find("install-update").is_none());
+        assert!(w.try_find("update-chip").is_none());
+        w.find("check-updates");
+    });
+}

@@ -172,10 +172,15 @@ Stable checks use the latest GitHub release's download endpoint. Nightly checks 
 GitHub source and the platform-specific nightly channel. Disabling nightlies waits for a newer
 stable build rather than automatically downgrading the installed app.
 
-**Software Updates…** in the session menu (and macOS application menu) offers explicit download and
-**Update and restart** actions. Restart enters the existing dirty-session Save/Discard/Cancel guard.
-After the guard continues, the host requests lifecycle disconnect off the GPUI thread, then arms
-the bounded in-memory installation plan and quits. The guard stays busy through this handoff. Only
+The session and macOS menus, Settings and the update chip open one GPUI dialog. The chip appears
+for Available and Ready and opens the dialog directly. Background checks never open it or push
+notifications. The worker reports Velopack percentages through the owner and projector. The dialog
+shows indeterminate progress when no percentage is available. Dismissal leaves the owner running.
+
+**Install & Restart** requires explicit confirmation and enters the dirty-session Save/Discard/Cancel guard.
+After the guard continues, the host requests lifecycle disconnect off the GPUI thread. Only an
+accepted disconnect (`changed: true`) permits arming the bounded in-memory plan and quitting.
+A superseded disconnect cancels the restart. The guard stays busy through this handoff. Only
 this explicit continuation arms installation; ordinary Quit never installs a downloaded update.
 The native quit hook starts Velopack's helper, which waits for the current process to exit before
 applying and restarting. This handoff must happen before AppKit termination, not in code after the

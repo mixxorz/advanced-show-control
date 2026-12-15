@@ -12,6 +12,7 @@ use crate::settings::{AppSettings, KeyboardShortcut, TimeDisplayFormat};
 use super::CommandDispatcher;
 use super::clipped_overlay::vertical_scrollbar_overlay;
 use super::keyboard::{CaptureResult, ShortcutCapture, normalized_physical_key, shortcuts_equal};
+use super::menu::SoftwareUpdates;
 use super::numeric_control::editable_numeric_control;
 use super::panel::panel_header;
 use super::state::{DeferredCommit, ProjectedEdit};
@@ -686,6 +687,15 @@ impl Render for SettingsView {
                         }),
                     ))
                     .child(section_title("UPDATES"))
+                    .child(setting_row(
+                        "Software Updates",
+                        control_button("settings-updates", match self.snapshot.updates.status {
+                            crate::updates::UpdateStatus::Idle | crate::updates::UpdateStatus::UpToDate => "Check for Updates…",
+                            _ => "View Updates…",
+                        }, "Open Software Updates")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(SoftwareUpdates), cx))
+                        .into_any_element(),
+                    ))
                     .child(self.toggle_row(
                         "automatically-check-for-updates",
                         "Automatically check for updates",
@@ -706,7 +716,7 @@ impl Render for SettingsView {
                         div()
                             .text_sm()
                             .text_color(rgb(CONSOLE_MUTED))
-                            .child("Stable releases are recommended for show use. Nightly builds are experimental. Automatic checks do not download or install updates. Download and installation are explicitly initiated; updates restart the app only after confirmation."),
+                            .child("Stable is recommended for shows. Nightly builds are experimental. Switching back to Stable waits for a newer build. Automatic checks never download or install updates."),
                     )
                     .child(section_title("KEYBOARD SHORTCUTS"))
                     .child(self.shortcut_row(

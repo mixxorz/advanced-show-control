@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     menu::PopupMenu,
     popover::Popover,
@@ -14,7 +14,8 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
-use super::theme::{CONSOLE_LINE, CONSOLE_LINE_STRONG};
+use super::theme::{ACCENT_ORANGE, CONSOLE_LINE, CONSOLE_LINE_STRONG};
+use crate::updates::UpdateStatus;
 
 pub const MENU_NEW_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "cmd-n"
@@ -75,6 +76,36 @@ pub fn install(cx: &mut App) {
         ]);
         cx.set_menus([application_menu()]);
     }
+}
+
+pub(super) fn update_chip(
+    status: &UpdateStatus,
+    action_context: FocusHandle,
+    disabled: bool,
+) -> Option<impl IntoElement> {
+    let label = match status {
+        UpdateStatus::Available => "Update available",
+        UpdateStatus::Ready => "Ready to install",
+        _ => return None,
+    };
+    Some(
+        div().flex().items_center().pl_2().child(
+            Button::new("update-chip")
+                .ghost()
+                .label(label)
+                .small()
+                .accessibility_label(format!("{label}. Open Software Updates"))
+                .tooltip("Open Software Updates")
+                .text_color(rgb(ACCENT_ORANGE))
+                .border_1()
+                .border_color(rgb(CONSOLE_LINE_STRONG))
+                .rounded_full()
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    action_context.dispatch_action(&SoftwareUpdates, window, cx);
+                }),
+        ),
+    )
 }
 
 pub fn session_menu_button(
