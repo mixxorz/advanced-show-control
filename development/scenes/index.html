@@ -940,14 +940,14 @@
 <p>For successive recalls sent by Advanced Show Control, the optional <a href="../settings/#asc-recall-interval">ASC recall interval</a> begins after readiness succeeds. The next queued recall waits for that interval, even when an earlier fade is still running. A readiness failure stops paused fades and cancels the remaining queued recalls rather than continuing with uncertain LV1 state.</p>
 <h2 id="link-a-missing-scene">Link a missing scene<a class="headerlink" href="#link-a-missing-scene" title="Permanent link">&para;</a></h2>
 <p>When an LV1 scene can no longer be found, its scene fade becomes unlinked. Its fade time and scope are retained, but <strong>Store</strong> and <strong>Recall</strong> are unavailable.</p>
-<p><img alt="An unlinked scene fade with linking controls." src="../assets/screenshots/scenes-unlinked.png" /></p>
+<p>When ASC matches your session to a confirmed LV1 scene list, it keeps unlinked scenes with a nonzero fade time, stored channel values, a scope selection, a cue in any list, or a Vocals lead. It removes other unlinked scenes from the session, including empty entries from older files.</p>
+<p>Disconnecting leaves your scenes intact. Cleanup can mark an opened session as changed. The file on disk stays unchanged until you save.</p>
 <ol>
 <li>Select the unlinked scene fade.</li>
-<li>Choose the intended scene from <strong>LV1 Scene</strong>.</li>
-<li>Select <strong>Link to scene</strong>.</li>
-<li>Confirm the scene number and name.</li>
+<li>Search by LV1 scene number or name, or scroll the list. Same-name matches appear first, but nothing is selected automatically.</li>
+<li>Check the number and name, select the intended scene, then choose <strong>Link to scene</strong>.</li>
 </ol>
-<p>If <strong>Overwrite Existing Fade Settings?</strong> appears, continue only when you intend to replace the fade already linked to that LV1 scene.</p>
+<p>If <strong>Overwrite Existing Fade Settings?</strong> appears, continue only when you intend to replace the fade already linked to that LV1 scene. Cues referencing the replaced fade may lose their scene link, and its Vocals lead assignment is removed.</p>
 <p><strong>Delete</strong> removes the scene fade from Advanced Show Control. It does not delete the scene in LV1.</p>
 <h2 id="copy-and-paste-scene-settings">Copy and paste scene settings<a class="headerlink" href="#copy-and-paste-scene-settings" title="Permanent link">&para;</a></h2>
 <p>Use <strong>Copy</strong> to retain the settings from the selected scene fade for a later paste. <strong>Copy</strong> retains the <strong>X-Fade</strong> time, <strong>FADER</strong> and <strong>PAN</strong> selections, stored channel target data, and selected channel scope. It does not change the source scene fade.</p>
