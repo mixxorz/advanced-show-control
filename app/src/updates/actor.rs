@@ -49,7 +49,7 @@ impl ReleaseCapability {
 enum UpdateWorker {
     Idle,
     Checking(Pending),
-    Downloading(Pending),
+    Downloading(Pending, std::sync::mpsc::Receiver<i16>),
 }
 impl UpdateWorker {
     fn running(&self) -> bool {
@@ -58,12 +58,12 @@ impl UpdateWorker {
     fn operation_mut(&mut self) -> Option<&mut Pending> {
         match self {
             Self::Idle => None,
-            Self::Checking(operation) | Self::Downloading(operation) => Some(operation),
+            Self::Checking(operation) | Self::Downloading(operation, _) => Some(operation),
         }
     }
     fn complete(&mut self) -> Pending {
         match std::mem::replace(self, Self::Idle) {
-            Self::Checking(operation) | Self::Downloading(operation) => operation,
+            Self::Checking(operation) | Self::Downloading(operation, _) => operation,
             Self::Idle => unreachable!("only a running worker completes"),
         }
     }
@@ -124,6 +124,9 @@ impl UpdatesTask {
         let mut state = UpdateState::default();
         let mut capability = ReleaseCapability::Empty;
         let mut worker = UpdateWorker::Checking(self.start_check(channel, automatic, None));
+        // Sample Velopack's synchronous progress channel at the projector cadence.
+        let mut progress_tick = tokio::time::interval(Duration::from_millis(100));
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut automatic_check = AutomaticCheck::None;
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(6 * 3600),
@@ -156,6 +159,7 @@ impl UpdatesTask {
                             state.error = None;
                         }
                         state.available_version = None;
+                        state.download_percent = None;
                         self.publish(&state);
                         automatic_check = automatic.into();
                     } else if newly_enabled { automatic_check = AutomaticCheck::Queued; }
@@ -189,11 +193,12 @@ impl UpdatesTask {
                             state.status = UpdateStatus::Downloading;
                             state.error = None;
                             self.publish(&state);
+                            let (progress, receiver) = std::sync::mpsc::channel();
                             worker = UpdateWorker::Downloading(Pending {
-                                task: tokio::task::spawn_blocking(move || Completion::Download(update.download())),
+                                task: tokio::task::spawn_blocking(move || Completion::Download(update.download(progress))),
                                 channel,
                                 reply: Some(reply),
-                            });
+                            }, receiver);
                         }
                         UpdatesCommand::PrepareInstall { reply } => {
                             // Read retained policy as well as watch notifications before handing out intent.
@@ -204,6 +209,16 @@ impl UpdatesTask {
                                 let _ = reply.send(result);
                             }
                         }
+                    }
+                }
+                _ = progress_tick.tick(), if state.status == UpdateStatus::Downloading => {
+                    if let UpdateWorker::Downloading(operation, receiver) = &worker
+                        && operation.channel == UpdateChannel::from(retained.borrow().settings.include_nightly_updates)
+                        && let Some(percent @ 0..=100) = receiver.try_iter().last()
+                        && state.download_percent != Some(percent as u8)
+                    {
+                        state.download_percent = Some(percent as u8);
+                        self.publish(&state);
                     }
                 }
                 result = async { (&mut worker.operation_mut().expect("pending operation").task).await }, if worker.running() => {
@@ -223,6 +238,7 @@ impl UpdatesTask {
                         continue;
                     }
                     channel = operation.channel;
+                    state.download_percent = None;
                     let downloaded = matches!(&result, Ok(Completion::Download(Ok(_))));
                     let outcome = match result {
                         Ok(Completion::Check(Ok(checked), network)) => {

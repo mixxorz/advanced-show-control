@@ -17,7 +17,8 @@ pub(super) trait Backend: Send + Sync {
 }
 pub(super) trait Candidate: Send + Sync {
     fn version(&self) -> String;
-    fn download(&self) -> Result<UpdateInstallPlan, String>;
+    fn download(&self, progress: std::sync::mpsc::Sender<i16>)
+    -> Result<UpdateInstallPlan, String>;
 }
 pub(super) struct VelopackBackend;
 struct VelopackCandidate {
@@ -89,9 +90,12 @@ impl Candidate for VelopackCandidate {
     fn version(&self) -> String {
         self.info.TargetFullRelease.Version.clone()
     }
-    fn download(&self) -> Result<UpdateInstallPlan, String> {
+    fn download(
+        &self,
+        progress: std::sync::mpsc::Sender<i16>,
+    ) -> Result<UpdateInstallPlan, String> {
         self.manager
-            .download_updates(&self.info, None)
+            .download_updates(&self.info, Some(progress))
             .map_err(|error| format!("Could not download the update: {error}"))?;
         let manager = self.manager.clone();
         let info = self.info.clone();
