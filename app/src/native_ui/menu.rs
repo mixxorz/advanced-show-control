@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName,
     button::{Button, ButtonVariants as _},
     menu::PopupMenu,
     popover::Popover,
@@ -14,7 +14,7 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
-use super::theme::{ACCENT_ORANGE, CONSOLE_LINE, CONSOLE_LINE_STRONG};
+use super::theme::{CONSOLE_LINE_STRONG, CONSOLE_MUTED};
 use crate::updates::UpdateStatus;
 
 pub const MENU_NEW_SHORTCUT: &str = if cfg!(target_os = "macos") {
@@ -78,33 +78,31 @@ pub fn install(cx: &mut App) {
     }
 }
 
-pub(super) fn update_chip(
+pub(super) fn update_icon(
     status: &UpdateStatus,
     action_context: FocusHandle,
     disabled: bool,
 ) -> Option<impl IntoElement> {
-    let label = match status {
-        UpdateStatus::Available => "Update available",
-        UpdateStatus::Ready => "Ready to install",
+    let (label, icon) = match status {
+        UpdateStatus::Available => (
+            "Update available",
+            Icon::default().data(include_bytes!("../../assets/icons/update.svg")),
+        ),
+        UpdateStatus::Ready => ("Ready to install", Icon::new(IconName::CircleCheck)),
         _ => return None,
     };
     Some(
-        div().flex().items_center().pl_2().child(
-            Button::new("update-chip")
-                .ghost()
-                .label(label)
-                .small()
-                .accessibility_label(format!("{label}. Open Software Updates"))
-                .tooltip("Open Software Updates")
-                .text_color(rgb(ACCENT_ORANGE))
-                .border_1()
-                .border_color(rgb(CONSOLE_LINE_STRONG))
-                .rounded_full()
-                .disabled(disabled)
-                .on_click(move |_, window, cx| {
-                    action_context.dispatch_action(&SoftwareUpdates, window, cx);
-                }),
-        ),
+        Button::new("update-icon")
+            .ghost()
+            .icon(icon)
+            .size_8()
+            .accessibility_label(format!("{label}. Open Software Updates"))
+            .tooltip(label)
+            .text_color(rgb(CONSOLE_MUTED))
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                action_context.dispatch_action(&SoftwareUpdates, window, cx);
+            }),
     )
 }
 
@@ -117,10 +115,9 @@ pub fn session_menu_button(
         .ghost()
         .accessibility_label("Session menu")
         .icon(IconName::Menu)
-        .size(px(50.))
+        .h(px(50.))
+        .w(px(42.))
         .border_0()
-        .border_r_1()
-        .border_color(rgb(CONSOLE_LINE))
         .rounded_none()
         .disabled(disabled);
     let trigger_style = trigger.style().clone();

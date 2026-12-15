@@ -16,7 +16,7 @@ use crate::settings::TimeDisplayFormat;
 use super::button::bordered_button;
 use super::cues::{CueListsView, displayed_next_cue_entry_id};
 use super::logs::LogsView;
-use super::menu::{session_menu_button, update_chip};
+use super::menu::{session_menu_button, update_icon};
 use super::scenes::ScenesView;
 use super::settings_view::SettingsView;
 use super::state::GoSubmissionGuard;
@@ -204,7 +204,7 @@ impl AppShell {
             .selected(active)
             .disabled(self.modal_open(cx) || self.session_menu == SessionMenuVisibility::Open)
             .px_5()
-            .when(compact, |tab| tab.px_2().text_sm())
+            .when(compact, |tab| tab.px_3())
             .py_4()
             .border_b_2()
             .border_color(rgb(if active {
@@ -256,12 +256,12 @@ impl Render for AppShell {
         let trigger_disabled = self.modal_open(cx) || self.shortcut_capture_active(cx);
         let actions_blocked = trigger_disabled || self.session_menu == SessionMenuVisibility::Open;
         let lockout_dispatcher = self.dispatcher.clone();
-        let chip = update_chip(
+        let update = update_icon(
             &self.snapshot.updates.status,
             self.action_context.clone(),
             actions_blocked,
         );
-        let compact_tabs = chip.is_some() && window.viewport_size().width < px(1100.);
+        let compact_tabs = window.viewport_size().width < px(1024.);
 
         div()
             .size_full()
@@ -285,24 +285,34 @@ impl Render for AppShell {
                             .flex()
                             .flex_1()
                             .items_stretch()
-                            .child(session_menu_button(
-                                self.action_context.clone(),
-                                trigger_disabled,
-                                {
-                                    let entity = cx.entity();
-                                    move |open, _, cx| {
-                                        entity.update(cx, |shell, cx| {
-                                            shell.session_menu = if *open {
-                                                SessionMenuVisibility::Open
-                                            } else {
-                                                SessionMenuVisibility::Closed
-                                            };
-                                            cx.notify();
-                                        });
-                                    }
-                                },
-                            ))
-                            .children(chip)
+                            .child(
+                                // Keep the tab strip stationary as update status changes.
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_20()
+                                    .flex_shrink_0()
+                                    .border_r_1()
+                                    .border_color(rgb(CONSOLE_LINE))
+                                    .child(session_menu_button(
+                                        self.action_context.clone(),
+                                        trigger_disabled,
+                                        {
+                                            let entity = cx.entity();
+                                            move |open, _, cx| {
+                                                entity.update(cx, |shell, cx| {
+                                                    shell.session_menu = if *open {
+                                                        SessionMenuVisibility::Open
+                                                    } else {
+                                                        SessionMenuVisibility::Closed
+                                                    };
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    ))
+                                    .children(update),
+                            )
                             .children(
                                 [
                                     (MainTab::Scenes, "Scenes"),

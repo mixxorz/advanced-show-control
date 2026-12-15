@@ -9,7 +9,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size};
 
 #[gpui_kit::test]
-fn software_updates_from_session_settings_and_one_click_chip(cx: &mut gpui_kit::TestAppContext) {
+fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::TestAppContext) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -115,15 +115,30 @@ fn software_updates_from_session_settings_and_one_click_chip(cx: &mut gpui_kit::
         w.click("dismiss-update", cx);
     });
 
+    let scenes_bounds = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.find("tab-Scenes").bounds()
+        })
+        .unwrap()
+    };
+    let initial_tab = scenes_bounds(cx);
     project(UpdateStatus::Available, None);
     frame(cx, |w, cx| {
         assert!(!w.has_active_dialog(cx));
         assert!(w.notifications(cx).is_empty());
-        let chip = w.find("update-chip").bounds();
-        assert!(w.find("session-menu").bounds().right() <= chip.left());
-        assert!(chip.right() <= w.find("tab-Scenes").bounds().left());
-        w.click("update-chip", cx);
+        let icon = w.find("update-icon");
+        assert_eq!(
+            icon.label(),
+            Some("Update available. Open Software Updates")
+        );
+        let hit = icon.bounds();
+        assert!(hit.size.width >= px(32.) && hit.size.height >= px(32.));
+        assert!(w.find("session-menu").bounds().right() <= hit.left());
+        assert!(hit.right() < w.find("tab-Scenes").bounds().left());
+        w.click("update-icon", cx);
     });
+    assert_eq!(scenes_bounds(cx), initial_tab);
     frame(cx, |w, cx| {
         assert!(w.try_find("popup-menu").is_none());
         w.click("release-notes", cx);
@@ -135,8 +150,10 @@ fn software_updates_from_session_settings_and_one_click_chip(cx: &mut gpui_kit::
     );
     project(UpdateStatus::Downloading, Some(42));
     frame(cx, |w, _| {
+        assert!(w.try_find("update-icon").is_none());
         w.find("update-progress");
     });
+    assert_eq!(scenes_bounds(cx), initial_tab);
     let UpdatesCommand::Download { reply } = requests.try_recv().unwrap() else {
         panic!("expected download")
     };
@@ -146,8 +163,13 @@ fn software_updates_from_session_settings_and_one_click_chip(cx: &mut gpui_kit::
         w.find("install-update");
         w.click("dismiss-update", cx);
     });
+    assert_eq!(scenes_bounds(cx), initial_tab);
     frame(cx, |w, cx| {
-        w.click("update-chip", cx);
+        assert_eq!(
+            w.find("update-icon").label(),
+            Some("Ready to install. Open Software Updates")
+        );
+        w.click("update-icon", cx);
     });
     frame(cx, |w, cx| {
         assert!(!w.has_active_prompt());
@@ -170,7 +192,7 @@ fn software_updates_from_session_settings_and_one_click_chip(cx: &mut gpui_kit::
     project(UpdateStatus::Idle, None);
     frame(cx, |w, _| {
         assert!(w.try_find("install-update").is_none());
-        assert!(w.try_find("update-chip").is_none());
+        assert!(w.try_find("update-icon").is_none());
         w.find("check-updates");
     });
 }
