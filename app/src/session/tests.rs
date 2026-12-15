@@ -405,7 +405,7 @@ async fn only_an_authoritative_list_prunes_unused_scenes_and_repeated_lists_are_
     let active = configs[1].internal_scene_id;
     let inactive = configs[3].internal_scene_id;
     document.scenes.selected_scene_internal_id = Some(configs[0].internal_scene_id);
-    document.scenes.vocals.singers.insert(0, "Singer".into());
+    document.scenes.vocals.inputs.insert(0, "Singer".into());
     document
         .scenes
         .vocals
@@ -1022,7 +1022,6 @@ async fn vocals_only_push_changes_stored_targets_and_manual_store_wins() {
     };
     for change in [
         VocalEdit::Add(3),
-        VocalEdit::Singer(3, "Alex".into()),
         VocalEdit::Lead(id, Some(3)),
         VocalEdit::LeadDb(-2.5),
     ] {

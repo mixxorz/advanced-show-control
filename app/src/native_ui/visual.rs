@@ -1397,7 +1397,7 @@ mod macos {
             },
             lockout,
             vocals: crate::scenes::VocalSetup {
-                singers: [(1, "Sam".into())].into(),
+                inputs: [(1, String::new())].into(),
                 leads: [(scene_a, 1)].into(),
                 ..Default::default()
             },

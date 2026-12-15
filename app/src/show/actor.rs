@@ -1666,7 +1666,7 @@ mod tests {
         });
         file.scene_configs[6].scope_toggles.faders = true;
         file.scene_configs[7].scope_toggles.pan = true;
-        file.vocals.singers.insert(0, "Singer".into());
+        file.vocals.inputs.insert(0, "Singer".into());
         file.vocals.leads.insert(Uuid::from_u128(10), 0);
         file.active_cue_list_id = Some(Uuid::from_u128(11));
         file.cue_lists = vec![
