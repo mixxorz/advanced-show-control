@@ -28,10 +28,13 @@ pub enum UpdateStatus {
 pub struct UpdateState {
     pub status: UpdateStatus,
     pub download_percent: Option<u8>,
+    pub available_release: Option<String>,
     pub available_version: Option<String>,
     pub error: Option<String>,
     pub current_version: Option<String>,
 }
+
+pub const RELEASES_URL: &str = "https://github.com/mixxorz/advanced-show-control/releases";
 
 pub type UpdatesHandle = mpsc::Sender<UpdatesCommand>;
 #[derive(Debug)]

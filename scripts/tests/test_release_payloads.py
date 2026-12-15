@@ -4,6 +4,7 @@ import io
 import json
 import plistlib
 import struct
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -100,6 +101,23 @@ class PayloadTests(unittest.TestCase):
             files[name] = replacement
             with self.subTest(name=name), self.assertRaises(ValueError):
                 payloads.validate_payload(zip_bytes(files), "macos", VERSION, "osx-universal-stable")
+
+    def test_published_feed_links_to_the_validated_tag_without_changing_the_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            stage = directory / "stage"
+            data = zip_bytes(macos_files())
+            name = "com.advancedshowcontrol.app-12.177.49536-osx-universal-stable-full.nupkg"
+            asset = {"PackageId": payloads.PACK_ID, "Version": VERSION, "Type": "Full", "FileName": name,
+                     "SHA1": hashlib.sha1(data).hexdigest(), "SHA256": hashlib.sha256(data).hexdigest(), "Size": len(data)}
+            feed = "releases.osx-universal-stable.json"
+            (directory / feed).write_text(json.dumps({"Assets": [asset]}))
+            (directory / name).write_bytes(data)
+            (directory / f"{payloads.PACK_ID}-osx-universal-stable-Portable.zip").write_bytes(zip_bytes(macos_files(True)))
+            payloads.validate_and_stage(directory, "macos", "v12", VERSION, stage)
+            published = json.loads((stage / feed).read_bytes())["Assets"][0]
+            self.assertEqual(published, {**asset, "NotesMarkdown": "https://github.com/mixxorz/advanced-show-control/releases/tag/v12"})
+            self.assertEqual((stage / name).read_bytes(), data)
 
     def test_feed_checks_reference_names_versions_hashes_and_sizes(self):
         filename = "com.advancedshowcontrol.app-12.177.49536-win-x64-stable-full.nupkg"

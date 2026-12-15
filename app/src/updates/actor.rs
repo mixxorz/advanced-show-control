@@ -159,6 +159,7 @@ impl UpdatesTask {
                             state.error = None;
                         }
                         state.available_version = None;
+                        state.available_release = None;
                         state.download_percent = None;
                         self.publish(&state);
                         automatic_check = automatic.into();
@@ -175,6 +176,7 @@ impl UpdatesTask {
                             }
                             capability = ReleaseCapability::Empty;
                             state.available_version = None;
+                            state.available_release = None;
                             state.error = None;
                             state.status = UpdateStatus::Checking;
                             self.publish(&state);
@@ -243,6 +245,7 @@ impl UpdatesTask {
                     let outcome = match result {
                         Ok(Completion::Check(Ok(checked), network)) => {
                             state.current_version = Some(checked.current);
+                            state.available_release = checked.release_tag;
                             let same_downloaded_version = capability.plan().is_some()
                                 && capability.candidate().map(|update| update.version())
                                     == checked.candidate.as_ref().map(|update| update.version());

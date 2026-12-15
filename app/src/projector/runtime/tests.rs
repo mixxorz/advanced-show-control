@@ -151,6 +151,7 @@ async fn updates_are_retained_for_late_projection_and_survive_generation_change(
     let updates = crate::updates::UpdateState {
         status: crate::updates::UpdateStatus::Available,
         download_percent: None,
+        available_release: Some("v12".into()),
         available_version: Some("2026.601.1200".into()),
         current_version: Some("2026.601.1100".into()),
         error: None,

@@ -20,6 +20,29 @@ fn release_routes_are_explicit_and_stable_bypasses_github_listing() {
     assert_eq!(release_route(true, "win-x64").channel, "win-x64-nightly");
 }
 
+#[test]
+fn only_canonical_asc_release_links_on_the_selected_channel_supply_display_tags() {
+    let stable = "https://github.com/mixxorz/advanced-show-control/releases/tag/v12";
+    let nightly =
+        "https://github.com/mixxorz/advanced-show-control/releases/tag/nightly-2026-12-13";
+    assert_eq!(backend::release_tag(stable, false), Some("v12"));
+    assert_eq!(
+        backend::release_tag(nightly, true),
+        Some("nightly-2026-12-13")
+    );
+    assert_eq!(backend::release_tag(nightly, false), None);
+    assert_eq!(backend::release_tag(stable, true), None);
+    assert_eq!(
+        backend::release_tag(&format!("{stable}/other"), false),
+        None
+    );
+    assert_eq!(
+        backend::release_tag("https://example.com/tag/v12", false),
+        None
+    );
+    assert_eq!(backend::release_tag("", false), None);
+}
+
 struct CheckRequest {
     nightly: bool,
     network: bool,
@@ -102,6 +125,7 @@ async fn request(
 fn checked(candidate: Option<Arc<dyn Candidate>>) -> Checked {
     Checked {
         current: "2026.601.1100".into(),
+        release_tag: candidate.as_ref().map(|_| "v12".into()),
         candidate,
     }
 }
@@ -157,6 +181,10 @@ async fn disabled_automatic_checks_still_allow_manual_check_and_download_never_i
     response.await.unwrap().unwrap();
     status(&bus, UpdateStatus::Ready).await;
     assert_eq!(state.borrow().updates.download_percent, None);
+    assert_eq!(
+        state.borrow().updates.available_release.as_deref(),
+        Some("v12")
+    );
     assert_eq!(launches.load(Ordering::SeqCst), 0);
     let (reply, response) = oneshot::channel();
     handle
@@ -380,6 +408,7 @@ async fn changing_channel_clears_an_already_downloaded_plan() {
         .unwrap();
     assert!(response.await.unwrap().is_err());
     assert_eq!(bus.state().borrow().updates.available_version, None);
+    assert_eq!(bus.state().borrow().updates.available_release, None);
     assert_eq!(launches.load(Ordering::SeqCst), 0);
 }
 
