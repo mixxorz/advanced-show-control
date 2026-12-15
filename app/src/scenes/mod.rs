@@ -16,7 +16,9 @@ pub use commands::{
 };
 pub use events::{ScenesEvent, ScenesProjectionState};
 pub type ScenesHandle = tokio::sync::mpsc::Sender<ScenesCommand>;
-pub(crate) use scene_alignment::{align_scene_configs, scene_alignment_diagnostic};
+pub(crate) use scene_alignment::{
+    align_scene_configs, reconcile_scene_configs, scene_alignment_diagnostic,
+};
 pub(crate) use state::ScenesState;
 pub use types::{ChannelConfig, ChannelRef, SceneConfig, SceneDocument, SceneScopeToggles};
 

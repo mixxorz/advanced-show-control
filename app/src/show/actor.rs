@@ -872,8 +872,12 @@ fn load_show_file_for_lv1(
         .scene_list
         .as_deref()
         .ok_or_else(|| "Open a session after LV1 scenes are loaded".to_string())?;
-    let aligned_scene_configs =
-        crate::scenes::align_scene_configs(imported_scene_configs.clone(), scene_list);
+    let aligned_scene_configs = crate::scenes::reconcile_scene_configs(
+        imported_scene_configs.clone(),
+        scene_list,
+        &imported.cue_list_snapshot.cue_lists,
+        &imported.snapshot.vocals,
+    );
     let alignment_diagnostic = (aligned_scene_configs != imported_scene_configs).then(|| {
         crate::scenes::scene_alignment_diagnostic(
             &imported_scene_configs,
@@ -1620,6 +1624,92 @@ mod tests {
         );
         assert_eq!(cue_document.cued_cue_entry_id, Some(intro_entry_id));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connected_load_prunes_unused_placeholders_in_memory_until_an_explicit_save() {
+        use crate::cue_lists::{CueEntry, CueList};
+        use crate::scenes::{ChannelConfig, ChannelRef};
+
+        let (show, _peers, scenes, _) = load_fixture(
+            AppEventBus::default(),
+            lv1_snapshot(vec![SceneListEntry {
+                index: 0,
+                name: "Linked".into(),
+            }]),
+            false,
+        );
+        let mut file = show_file(vec![
+            file_scene(scene_config(1, None, "Old empty", 0)),
+            file_scene(scene_config(2, Some(0), "Linked", 0)),
+            file_scene(scene_config(3, Some(1), "New empty", 0)),
+            file_scene(scene_config(4, None, "Timed", 500)),
+            file_scene(scene_config(5, None, "Stored", 0)),
+            file_scene(scene_config(6, None, "Scoped", 0)),
+            file_scene(scene_config(7, None, "Faders", 0)),
+            file_scene(scene_config(8, None, "Pan", 0)),
+            file_scene(scene_config(9, None, "Cue", 0)),
+            file_scene(scene_config(10, None, "Lead", 0)),
+        ]);
+        file.scene_configs[4].channel_configs.push(ChannelConfig {
+            group: 0,
+            channel: 1,
+            fader_db: Some(0.0),
+            pan: None,
+            balance: None,
+            width: None,
+            pan_mode: None,
+        });
+        file.scene_configs[5].scoped_channels.push(ChannelRef {
+            group: 0,
+            channel: 1,
+        });
+        file.scene_configs[6].scope_toggles.faders = true;
+        file.scene_configs[7].scope_toggles.pan = true;
+        file.vocals.inputs.insert(0, "Singer".into());
+        file.vocals.leads.insert(Uuid::from_u128(10), 0);
+        file.active_cue_list_id = Some(Uuid::from_u128(11));
+        file.cue_lists = vec![
+            CueList {
+                id: Uuid::from_u128(11),
+                name: "Active".into(),
+                entries: vec![],
+            },
+            CueList {
+                id: Uuid::from_u128(12),
+                name: "Other".into(),
+                entries: vec![CueEntry {
+                    id: Uuid::from_u128(13),
+                    scene_internal_id: Uuid::from_u128(9),
+                }],
+            },
+        ];
+        let dir = TestDir::new("prune");
+        let path = dir.path().join("original.ascs");
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = load_show(&show, path.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(current_show_state(&show).await.show_file_dirty);
+        assert_eq!(loaded.selected_scene_internal_id, Some(Uuid::from_u128(2)));
+        let document = get_scene_document(&scenes).await;
+        assert_eq!(document.scene_configs.len(), 8);
+        assert_eq!(
+            document.selected_scene_internal_id,
+            loaded.selected_scene_internal_id
+        );
+
+        let saved_path = dir.path().join("saved.ascs");
+        save_show(&show, saved_path.clone()).await.unwrap();
+        let saved = crate::show_file::read_show_file(&saved_path).unwrap();
+        file.scene_configs.remove(2);
+        file.scene_configs.remove(0);
+        assert_eq!(saved.scene_configs, file.scene_configs);
+        assert_eq!(saved.cue_lists, file.cue_lists);
+        assert_eq!(saved.vocals, file.vocals);
+        load_show(&show, saved_path).await.unwrap();
+        assert!(!current_show_state(&show).await.show_file_dirty);
+        assert_eq!(get_scene_document(&scenes).await, document);
     }
 
     #[tokio::test]

@@ -9,7 +9,9 @@ use super::SceneConfig;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VocalSetup {
-    pub singers: BTreeMap<i32, String>,
+    /// Only the keys select mics. Preserve old ASC labels when saving existing shows.
+    #[serde(rename = "singers")]
+    pub inputs: BTreeMap<i32, String>,
     pub leads: BTreeMap<Uuid, i32>,
     pub lead_db: f64,
     pub backing_db: f64,
@@ -18,7 +20,7 @@ pub struct VocalSetup {
 impl Default for VocalSetup {
     fn default() -> Self {
         Self {
-            singers: BTreeMap::new(),
+            inputs: BTreeMap::new(),
             leads: BTreeMap::new(),
             lead_db: 0.,
             backing_db: -6.,
@@ -30,7 +32,6 @@ impl Default for VocalSetup {
 pub enum VocalEdit {
     Add(i32),
     Remove(i32),
-    Singer(i32, String),
     Lead(Uuid, Option<i32>),
     LeadDb(f64),
     BackingDb(f64),
@@ -89,8 +90,8 @@ impl VocalSetup {
         if !Self::valid_level(self.lead_db) || !Self::valid_level(self.backing_db) {
             return Err("Vocal levels must be between −144 and +10 dB.".into());
         }
-        if self.singers.keys().any(|&ch| ch < 0 || ch == i32::MAX)
-            || self.leads.values().any(|ch| !self.singers.contains_key(ch))
+        if self.inputs.keys().any(|&ch| ch < 0 || ch == i32::MAX)
+            || self.leads.values().any(|ch| !self.inputs.contains_key(ch))
         {
             return Err("Invalid vocal input assignment.".into());
         }
@@ -109,7 +110,7 @@ impl VocalSetup {
             };
             // Skip the entire song if any mic is absent or ambiguous.
             let levels = self
-                .singers
+                .inputs
                 .keys()
                 .map(|&ch| {
                     let mut inputs = scene
@@ -123,7 +124,7 @@ impl VocalSetup {
             if let Some(levels) = levels {
                 let warning = if scene.scope_toggles.faders {
                     let excluded: Vec<_> = self
-                        .singers
+                        .inputs
                         .keys()
                         .copied()
                         .filter(|&ch| {
@@ -169,17 +170,11 @@ impl VocalSetup {
                 }) {
                     return Err("Store a scene with this input first.".into());
                 }
-                next.singers.entry(ch).or_default();
+                next.inputs.entry(ch).or_default();
             }
             VocalEdit::Remove(ch) => {
-                next.singers.remove(&ch);
+                next.inputs.remove(&ch);
                 next.leads.retain(|_, lead| *lead != ch);
-            }
-            VocalEdit::Singer(ch, name) => {
-                *next
-                    .singers
-                    .get_mut(&ch)
-                    .ok_or("Vocal input no longer selected.")? = name;
             }
             VocalEdit::Lead(id, Some(ch)) => {
                 let mut matches = scenes.iter().filter(|s| s.internal_scene_id == id);
@@ -209,7 +204,7 @@ impl VocalSetup {
                 {
                     let lead = self.leads[&scene.internal_scene_id];
                     for input in &mut scene.channel_configs {
-                        if input.group == 0 && self.singers.contains_key(&input.channel) {
+                        if input.group == 0 && self.inputs.contains_key(&input.channel) {
                             let level = if input.channel == lead {
                                 self.lead_db
                             } else {
@@ -265,6 +260,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_vocal_labels_survive_a_push_and_round_trip_without_naming_new_inputs() {
+        let mut songs = [song(1)];
+        let id = songs[0].internal_scene_id;
+        let old = serde_json::json!({
+            "singers": {"1": "Legacy name"},
+            "leads": {id.to_string(): 1},
+            "leadDb": -1.0, "backingDb": -7.0
+        });
+        let mut setup: VocalSetup = serde_json::from_value(old).unwrap();
+        setup.edit(&mut songs, VocalEdit::Add(2)).unwrap();
+        let plan = setup.plan(&songs);
+        setup.edit(&mut songs, VocalEdit::Push(plan)).unwrap();
+        assert_eq!(songs[0].channel_configs[0].fader_db, Some(-7.));
+        assert_eq!(songs[0].channel_configs[1].fader_db, Some(-1.));
+        let saved = serde_json::to_value(&setup).unwrap();
+        assert_eq!(
+            saved["singers"],
+            serde_json::json!({"1": "Legacy name", "2": ""})
+        );
+        assert_eq!(saved["leads"][id.to_string()], 1);
+    }
+
+    #[test]
     fn review_flags_inaudible_targets_and_expires_when_scope_changes() {
         let mut songs = [song(1), song(2), song(3)];
         let full = ChannelRef {
@@ -279,7 +297,7 @@ mod tests {
         songs[2].scope_toggles.faders = true;
         songs[2].scoped_channels.push(full.clone());
         let mut setup = VocalSetup {
-            singers: [(1, "Sam".into()), (2, "Max".into())].into(),
+            inputs: [(1, "Sam".into()), (2, "Max".into())].into(),
             leads: songs.iter().map(|s| (s.internal_scene_id, 1)).collect(),
             ..Default::default()
         };
@@ -311,7 +329,7 @@ mod tests {
         songs[6].channel_configs.push(duplicate);
         let mut expected = songs.clone();
         let mut setup = VocalSetup {
-            singers: [(1, "Sam".into()), (2, "Sam".into())].into(),
+            inputs: [(1, "Sam".into()), (2, "Sam".into())].into(),
             leads: songs
                 .iter()
                 .skip(1)
