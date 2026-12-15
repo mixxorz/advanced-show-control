@@ -132,15 +132,24 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
             icon.label(),
             Some("Update available. Open Software Updates")
         );
+        let menu = w.find("session-menu").bounds();
         let hit = icon.bounds();
-        assert!(hit.size.width >= px(32.) && hit.size.height >= px(32.));
-        assert!(w.find("session-menu").bounds().right() <= hit.left());
-        assert!(hit.right() < w.find("tab-Scenes").bounds().left());
         let dot = w.find("update-dot").bounds();
         assert_eq!(dot.size, size(px(6.), px(6.)));
-        assert_eq!(dot.center(), hit.center());
-        // The full button accepts a click well outside the visible dot.
-        w.click_at("update-icon", point(px(5.), px(16.)), cx);
+        assert!(hit.size.width >= px(24.) && hit.size.height >= px(24.));
+        assert!(hit.left() > menu.center().x && hit.right() <= menu.right());
+        assert!(hit.top() >= menu.top() && hit.bottom() <= menu.center().y);
+        assert!(dot.center().x > menu.center().x && dot.center().x <= menu.center().x + px(10.));
+        assert!(dot.center().y < menu.center().y && dot.center().y >= menu.center().y - px(10.));
+        assert_eq!(menu.right(), w.find("tab-Scenes").bounds().left());
+        w.click("session-menu", cx);
+        w.find("popup-menu");
+        assert!(!w.has_active_dialog(cx));
+        w.press("escape", cx);
+    });
+    frame(cx, |w, cx| {
+        assert!(w.try_find("popup-menu").is_none());
+        w.click("update-dot", cx);
     });
     assert_eq!(scenes_bounds(cx), initial_tab);
     frame(cx, |w, cx| {
@@ -174,7 +183,8 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
             Some("Ready to install. Open Software Updates")
         );
         assert_eq!(w.find("update-dot").bounds().size, size(px(6.), px(6.)));
-        w.click("update-icon", cx);
+        // The badge accepts a click outside the visible dot.
+        w.click_at("update-icon", point(px(12.), px(12.)), cx);
     });
     frame(cx, |w, cx| {
         assert!(!w.has_active_prompt());

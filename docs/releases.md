@@ -51,7 +51,7 @@ GitHub token is required. An older release without Velopack feeds cannot supply 
 - **Include nightly updates** defaults off.
 - Manual checks remain available when automatic checks are off.
 - Checks never download, and downloads never install.
-- **Software Updates…**, Settings and the orange dot beside the session button open the same dialog.
+- **Software Updates…**, Settings and the orange dot on the session menu icon open the same dialog.
   Background checks never open it or show a notification over the controls.
 - **Download Update** reports Velopack progress. Only a verified download offers **Install & Restart**.
   Choosing **Later** leaves the download available during this run. Restart requires separate confirmation.

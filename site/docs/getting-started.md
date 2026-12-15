@@ -10,7 +10,7 @@ On Windows, run the x64 **MSI installer** for a per-user installation and Start-
 
 ### Software updates
 
-Open **Software Updates…** in the session menu or go to **Settings → Updates**. Automatic checks are on by default. When a newer build is available, a small orange dot appears beside the session menu. Hover to see **Update available** or click once to open the same window.
+Open **Software Updates…** in the session menu or go to **Settings → Updates**. Automatic checks are on by default. When a newer build is available, a small orange dot appears on the upper-right corner of the session menu icon. Hover over the dot to see **Update available** or click it once to open the same window. Clicking the three lines still opens the session menu.
 
 Choose **What’s New** to read the release notes. **Download Update** shows progress and leaves installation up to you. Choose **Later** to keep working, then click the same dot to return during the same app run. Hover over the dot to see **Ready to install**. Quitting normally won’t install the download.
 

@@ -16,7 +16,7 @@ use crate::settings::TimeDisplayFormat;
 use super::button::bordered_button;
 use super::cues::{CueListsView, displayed_next_cue_entry_id};
 use super::logs::LogsView;
-use super::menu::{session_menu_button, update_icon};
+use super::menu::{session_menu_button, update_badge};
 use super::scenes::ScenesView;
 use super::settings_view::SettingsView;
 use super::state::GoSubmissionGuard;
@@ -256,10 +256,11 @@ impl Render for AppShell {
         let trigger_disabled = self.modal_open(cx) || self.shortcut_capture_active(cx);
         let actions_blocked = trigger_disabled || self.session_menu == SessionMenuVisibility::Open;
         let lockout_dispatcher = self.dispatcher.clone();
-        let update = update_icon(
+        let update = update_badge(
             &self.snapshot.updates.status,
             self.action_context.clone(),
             actions_blocked,
+            cx,
         );
         let compact_tabs = window.viewport_size().width < px(1024.);
 
@@ -286,14 +287,11 @@ impl Render for AppShell {
                             .flex_1()
                             .items_stretch()
                             .child(
-                                // Keep the tab strip stationary as update status changes.
                                 div()
+                                    .relative()
                                     .flex()
                                     .items_center()
-                                    .w_20()
                                     .flex_shrink_0()
-                                    .border_r_1()
-                                    .border_color(rgb(CONSOLE_LINE))
                                     .child(session_menu_button(
                                         self.action_context.clone(),
                                         trigger_disabled,

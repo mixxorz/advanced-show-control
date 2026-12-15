@@ -220,12 +220,11 @@ mod macos {
             let cue_lists_tab = window.find("tab-Cue Lists").bounds();
             let vocals_tab = window.find("tab-Vocals").bounds();
             let logs_tab = window.find("tab-Logs").bounds();
-            assert_eq!(session_menu.size, size(px(42.), px(50.)));
+            assert_eq!(session_menu.size, size(px(60.), px(50.)));
             assert_eq!(session_menu.top(), top_bar.top() + px(1.));
             assert_eq!(session_menu.bottom(), top_bar.bottom() - px(1.));
-            // Leave space for the update button without shifting Scenes when it appears.
             assert!(window.try_find("update-icon").is_none());
-            assert!(scenes_tab.left() - session_menu.right() >= px(32.));
+            assert_eq!(session_menu.right(), scenes_tab.left());
             assert!(window.try_find("tab-Events").is_none());
             assert_eq!(cue_lists_tab.right(), vocals_tab.left());
             assert_eq!(vocals_tab.right(), logs_tab.left());
