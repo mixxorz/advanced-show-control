@@ -2108,6 +2108,14 @@ mod tests {
         assert_eq!(alternating_fast_loop[5].position, PAN_FAMILY_DEFAULT);
     }
 
+    fn register_empty_show(stream: &mut std::net::TcpStream) {
+        for (address, value) in [("/handshake", 1), ("/Notify/SceneList", 0)] {
+            let frame =
+                advanced_show_control::lv1::encode_frame(address, &[OscArg::Int(value)]).unwrap();
+            stream.write_all(&frame).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn wait_for_channels_returns_snapshot_after_channels_arrive() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2115,6 +2123,7 @@ mod tests {
 
         let server = tokio::task::spawn_blocking(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            register_empty_show(&mut stream);
             std::thread::sleep(Duration::from_millis(150));
 
             let mut args = vec![advanced_show_control::lv1::osc::OscArg::Int(1)];
@@ -2177,6 +2186,7 @@ mod tests {
 
         let server = tokio::task::spawn_blocking(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            register_empty_show(&mut stream);
             let channels = vec![
                 advanced_show_control::lv1::osc::OscArg::Int(1),
                 advanced_show_control::lv1::osc::OscArg::String("Channel 1".to_string()),
