@@ -633,7 +633,12 @@ impl RecallCoordinator {
         } else {
             let same_scene_repeat_delay =
                 Duration::from_millis(settings.same_scene_recall_threshold_ms);
-            (!recall_state.accepts_at(&observation.scene, Instant::now(), same_scene_repeat_delay))
+            // Keep recording the startup baseline for unsolicited echoes. A newer exact
+            // response to our own dispatch is evidence of a recall even during arming.
+            let accepted =
+                recall_state.accepts_at(&observation.scene, now, same_scene_repeat_delay);
+            let explicit_during_arming = queue_readiness.is_some() && recall_state.is_arming();
+            (!accepted && !explicit_during_arming)
                 .then(|| "scene not accepted by recall policy".to_string())
         };
         if let Some(reason) = skipped_reason.as_deref()

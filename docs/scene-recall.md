@@ -26,7 +26,7 @@ A blocked, skipped, disabled, stale, or ambiguous direct LV1 observation does no
 
 LV1-originated observations pass additional gates before normal Fade policy:
 
-- **2-second arming window:** after connection or scene-library recovery, observations update the current-scene baseline instead of triggering a fade. The last observation seen during this window becomes the baseline.
+- **2-second arming window:** after connection or scene-library recovery, observations update the current-scene baseline instead of triggering a fade. The last observation seen during this window becomes the baseline. After a session load or reconnect, an exact newer response to an explicit ASC recall can start its validated fade immediately, even as the baseline is being established. Unsolicited observations remain suppressed throughout arming.
 - **500 ms scene-list-edit suppression:** a changed scene list temporarily suppresses observations so an intermediate edit state cannot trigger a fade. Resending an identical list does not reopen the window.
 - **Configurable same-scene repeat suppression:** an exact index/name observation repeated below the configured threshold is suppressed. The default is 500 ms, and an observation exactly at the boundary is eligible. This suppresses observations, not admission of distinct explicit FIFO requests.
 

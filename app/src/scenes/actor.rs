@@ -3332,6 +3332,70 @@ mod tests {
         assert!(fixture.try_next_lv1_recall().is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn first_explicit_recall_after_session_load_admits_one_configured_fade() {
+        for startup_echo in [false, true] {
+            let mut fixture = FadeReservationLockoutFixture::connected_with_scenes(vec![
+                queue_scene_with_fader(1, "Intro", 1_000),
+                queue_scene(2, "Verse"),
+            ])
+            .await;
+            let scene = SceneState {
+                index: 1,
+                name: "Intro".to_string(),
+            };
+            fixture.set_snapshot(Lv1StateSnapshot {
+                connection: ConnectionStatus::Connected,
+                scene: Some(scene.clone()),
+                scene_list: vec![scene_entry(1, "Intro"), scene_entry(2, "Verse")].into(),
+                channels: vec![crate::lv1::ChannelInfo {
+                    group: 0,
+                    channel: 0,
+                    name: "Channel 0".to_string(),
+                    gain_db: 0.0,
+                    muted: false,
+                    pan: None,
+                    balance: None,
+                    width: None,
+                    pan_mode: None,
+                }],
+                ping_sequence: 10,
+            });
+
+            if startup_echo {
+                fixture.publish_scene_observation(1, scene.clone());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert!(fixture.fade_commands.try_recv().is_err());
+            }
+            let first = fixture.send_recall(uuid::Uuid::from_u128(1)).await;
+            let dispatch = fixture.next_lv1_recall().await;
+            assert_eq!(dispatch.scene_index, 1);
+            dispatch.reply(Ok(RecallSceneDispatch {
+                scene_observation_sequence: 1,
+            }));
+            assert!(first.await.unwrap().is_ok());
+            fixture.publish_scene_observation(2, scene.clone());
+            let Some(FadeCommand::RecallSceneFade {
+                config,
+                reply,
+                readiness,
+                ..
+            }) = fixture.fade_commands.recv().await
+            else {
+                panic!("first explicit recall should start its configured fade");
+            };
+            assert_eq!(config.duration_ms, 1_000);
+            assert_eq!(config.targets.len(), 1);
+            assert_eq!(config.targets[0].target, -12.5);
+            reply.unwrap().send(Ok(())).unwrap();
+            assert!(readiness.completion.is_some());
+            fixture.publish_scene_observation(3, scene);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(fixture.fade_commands.try_recv().is_err());
+            assert!(fixture.lv1_recalls.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn recall_queue_waits_for_exact_newer_observation_and_two_later_pings() {
         let mut fixture = RecallCoordinatorFixture::connected_with_scenes(vec![
