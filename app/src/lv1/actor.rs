@@ -302,8 +302,7 @@ async fn wait_for_attempt_gate(gate: &Option<std::sync::Arc<tokio::sync::Notify>
 enum TransportPhase {
     Connecting,
     Registering(Lv1TcpClient),
-    Draining(Lv1TcpClient),
-    Connected(Lv1TcpClient),
+    Session(Lv1TcpClient),
     RetryDelay(Option<Lv1TcpClient>),
     Stopped,
 }
@@ -347,25 +346,17 @@ async fn run_actor(
                     client.register_myfoh(PRODUCTION_DEVICE_NAME, &uuid).await
                 };
                 match await_pending_operation(registration, &state, &mut cmd_rx).await {
-                    PendingOperationResult::Completed(Ok(())) => TransportPhase::Draining(client),
+                    PendingOperationResult::Completed(Ok(())) => TransportPhase::Session(client),
                     PendingOperationResult::CommandChannelClosed => TransportPhase::Stopped,
                     PendingOperationResult::Completed(Err(_))
                     | PendingOperationResult::TimedOut => TransportPhase::RetryDelay(Some(client)),
                 }
             }
-            TransportPhase::Draining(client) => {
-                state.connection = ConnectionStatus::Connected;
+            TransportPhase::Session(mut client) => {
+                state.connection = ConnectionStatus::Connecting;
+                state.fan_out(Lv1Event::Connecting);
                 state.heartbeat.receive(Instant::now());
-                tokio::task::yield_now().await;
-                // Registered transport: all earlier commands are dispositioned before Connected.
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    drain_disconnected_command(cmd, &state, Ok(()));
-                }
-                state.fan_out(Lv1Event::Connected);
-                TransportPhase::Connected(client)
-            }
-            TransportPhase::Connected(mut client) => {
-                let disconnected = run_connected(&mut client, &mut state, &mut cmd_rx).await;
+                let disconnected = run_session(&mut client, &mut state, &mut cmd_rx).await;
                 state.connection = ConnectionStatus::Disconnected;
                 state.scene = None;
                 state.scene_list = Default::default();
@@ -399,6 +390,8 @@ async fn run_actor(
 enum DisconnectReason {
     TcpError(String),
     PingTimeout,
+    RegistrationRejected,
+    RegistrationTimeout,
     CommandChannelClosed,
 }
 
@@ -406,6 +399,10 @@ impl std::fmt::Display for DisconnectReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DisconnectReason::TcpError(detail) => write!(f, "TCP error: {detail}"),
+            DisconnectReason::RegistrationRejected => write!(f, "LV1 rejected registration"),
+            DisconnectReason::RegistrationTimeout => {
+                write!(f, "waiting for LV1 registration and scene list timed out")
+            }
             DisconnectReason::PingTimeout => write!(f, "ping timeout"),
             DisconnectReason::CommandChannelClosed => write!(f, "command channel closed"),
         }
@@ -425,7 +422,7 @@ enum WriterMessage {
  * A successful recall dispatch MUST report the scene-observation sequence captured before the
  * recall bytes are queued, allowing callers to require a strictly newer observation.
  */
-async fn run_connected(
+async fn run_session(
     client: &mut Lv1TcpClient,
     state: &mut ActorState,
     cmd_rx: &mut mpsc::Receiver<Lv1Command>,
@@ -441,6 +438,11 @@ async fn run_connected(
         state.heartbeat.deadline(PING_TIMEOUT),
     ));
     tokio::pin!(ping_deadline);
+    let mut acknowledged = false;
+    // Keep answering pings while the console sends its initial state. A ping is
+    // neither an acknowledgement nor a scene catalog and cannot extend this limit.
+    let registration_deadline = tokio::time::sleep(CONNECTION_ATTEMPT_TIMEOUT);
+    tokio::pin!(registration_deadline);
 
     loop {
         if Instant::now() > state.heartbeat.deadline(PING_TIMEOUT) {
@@ -449,6 +451,9 @@ async fn run_connected(
         }
 
         tokio::select! {
+            _ = &mut registration_deadline, if state.connection == ConnectionStatus::Connecting => {
+                return DisconnectReason::RegistrationTimeout;
+            }
             _ = &mut ping_deadline => {
                 state.heartbeat.expire();
                 return DisconnectReason::PingTimeout;
@@ -484,7 +489,22 @@ async fn run_connected(
                                     ping_deadline.as_mut().reset(tokio::time::Instant::from_std(state.heartbeat.deadline(PING_TIMEOUT)));
                                     continue;
                                 }
-                                handle_message(state, &msg);
+                                if msg.address == "/handshake" {
+                                    if !matches!(msg.args.as_slice(), [OscArg::Int(1)]) {
+                                        return DisconnectReason::RegistrationRejected;
+                                    }
+                                    acknowledged = true;
+                                } else {
+                                    handle_message(state, &msg);
+                                }
+                                if state.connection == ConnectionStatus::Connecting && acknowledged
+                                    && matches!(state.scene_list, super::state::SceneLibrary::Known(_))
+                                {
+                                    while let Ok(cmd) = cmd_rx.try_recv() {
+                                        drain_disconnected_command(cmd, state, Ok(()));
+                                    }
+                                    state.publish_connected();
+                                }
                             }
                         }
                     }
@@ -493,6 +513,9 @@ async fn run_connected(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None => return DisconnectReason::CommandChannelClosed,
+                    Some(cmd) if state.connection == ConnectionStatus::Connecting => {
+                        drain_disconnected_command(cmd, state, Err(Lv1ActorError::NotConnected));
+                    }
                     Some(Lv1Command::GetState { reply }) => {
                         let _ = reply.send(state.snapshot());
                     }
@@ -759,6 +782,17 @@ mod tests {
         assert_disconnected_state_responds_promptly(&handle).await;
     }
 
+    async fn register_empty_show(stream: &mut tokio::net::TcpStream) {
+        stream
+            .write_all(&encode_frame("/handshake", &[OscArg::Int(1)]).unwrap())
+            .await
+            .unwrap();
+        stream
+            .write_all(&encode_frame("/Notify/SceneList", &[OscArg::Int(0)]).unwrap())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn actor_answers_state_requests_without_losing_stalled_registration() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -778,7 +812,7 @@ mod tests {
         );
         task.spawn();
 
-        let (_stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
         tokio::task::yield_now().await;
         assert_disconnected_state_responds_promptly(&handle).await;
         assert!(
@@ -787,6 +821,7 @@ mod tests {
         );
 
         registration_gate.notify_one();
+        register_empty_show(&mut stream).await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !matches!(
                 events.recv().await.unwrap(),
@@ -811,7 +846,8 @@ mod tests {
         let (handle, task) = build_actor("127.0.0.1".to_string(), port, bus, 0);
         task.spawn();
 
-        let (stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        register_empty_show(&mut stream).await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !matches!(
                 events.recv().await.unwrap(),

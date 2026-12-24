@@ -155,8 +155,31 @@ impl ActorState {
         }
     }
 
-    pub(super) fn fan_out(&mut self, event: Lv1Event) {
-        self.event_bus.publish_lv1(self.generation, event);
+    pub(super) fn fan_out(&self, event: Lv1Event) {
+        // Mirror early notifications locally. In particular a list arriving before
+        // registration succeeds must never reconcile a saved show.
+        if self.connection != ConnectionStatus::Connecting || matches!(event, Lv1Event::Connecting)
+        {
+            self.event_bus.publish_lv1(self.generation, event);
+        }
+    }
+
+    pub(super) fn publish_connected(&mut self) {
+        let SceneLibrary::Known(entries) = &self.scene_list else {
+            return;
+        };
+        self.connection = ConnectionStatus::Connected;
+        self.fan_out(Lv1Event::Connected);
+        self.fan_out(Lv1Event::SceneListChanged(entries.clone()));
+        if !self.channels.is_empty() {
+            self.fan_out(Lv1Event::ChannelTopologyChanged(self.channels.clone()));
+        }
+        if let Some(scene) = &self.scene {
+            self.fan_out(Lv1Event::SceneChanged(SceneObservation {
+                sequence: self.scene_observation_sequence,
+                scene: scene.clone(),
+            }));
+        }
     }
 
     pub(super) fn diagnose(&mut self, message: impl Into<String>) {

@@ -162,10 +162,9 @@ impl AppRoot {
                     }
                     open_connection_state.borrow_mut().open_manual();
                     open_connection_focus.focus(window, cx);
-                    let systems = open_snapshot.borrow().discovered_lv1_systems.clone();
                     begin_automatic_latency_probes(
                         &open_connection_state,
-                        &systems,
+                        &open_snapshot.borrow(),
                         |session_id, attempt_id, identity| {
                             open_dispatcher.probe_latency(session_id, attempt_id, identity, None);
                         },
@@ -471,11 +470,10 @@ impl AppRoot {
             return;
         }
 
-        let systems = self.latest_snapshot.borrow().discovered_lv1_systems.clone();
         let dispatcher = self.dispatcher.clone();
         begin_automatic_latency_probes(
             &self.connection,
-            &systems,
+            &self.latest_snapshot.borrow(),
             move |session_id, attempt_id, identity| {
                 dispatcher.probe_latency(session_id, attempt_id, identity, None);
             },

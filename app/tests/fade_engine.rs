@@ -17,6 +17,16 @@ fn lv1_frame(address: &str, args: &[OscArg]) -> Vec<u8> {
     encode_frame(address, args).unwrap()
 }
 
+fn send_initial_state(stream: &mut std::net::TcpStream, channels: &[OscArg]) {
+    for frame in [
+        lv1_frame("/handshake", &[OscArg::Int(1)]),
+        lv1_frame("/Channels", channels),
+        lv1_frame("/Notify/SceneList", &[OscArg::Int(0)]),
+    ] {
+        stream.write_all(&frame).unwrap();
+    }
+}
+
 fn build_and_spawn_actor(
     host: String,
     port: u16,
@@ -260,12 +270,7 @@ async fn zero_duration_fade_sends_final_gain_without_running_state() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
 
         let mut buf = [0_u8; 1024];
         let mut decoder = TestFrameDecoder::default();
@@ -357,12 +362,7 @@ async fn timed_pan_only_fade_completes_without_sending_gain_commands() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
 
         let mut buf = [0_u8; 1024];
         let mut decoder = TestFrameDecoder::default();
@@ -446,12 +446,7 @@ async fn zero_duration_pan_family_targets_send_exact_final_values() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &two_channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &two_channels_args());
 
         let mut buf = [0_u8; 1024];
         let mut decoder = TestFrameDecoder::default();
@@ -556,12 +551,7 @@ async fn pan_family_override_cancels_pan_targets_without_stopping_fader() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
         std::thread::sleep(std::time::Duration::from_millis(400));
         stream
             .write_all(&lv1_frame(
@@ -683,12 +673,7 @@ async fn fader_override_keeps_pan_family_targets_active_for_same_channel() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
 
         let mut buf = [0_u8; 1024];
         let mut decoder = TestFrameDecoder::default();
@@ -819,12 +804,7 @@ async fn same_scene_non_fader_targets_do_not_finish_active_fader_fade() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
         std::thread::sleep(std::time::Duration::from_millis(600));
     });
 
@@ -885,12 +865,7 @@ async fn engine_emits_fade_started_and_completed() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
         std::thread::sleep(std::time::Duration::from_secs(3));
     });
 
@@ -941,12 +916,7 @@ async fn different_scene_fade_while_running_replaces_previous_channel() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 
@@ -1024,12 +994,7 @@ async fn different_scene_fade_does_not_cancel_unrelated_channel() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &two_channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &two_channels_args());
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 
@@ -1108,12 +1073,7 @@ async fn recalling_same_scene_finishes_only_that_scene_channels() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &two_channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &two_channels_args());
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 
@@ -1200,12 +1160,7 @@ async fn replacement_fade_starts_from_active_mid_fade_value() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
 
         let mut buf = [0_u8; 1024];
         let mut decoder = TestFrameDecoder::default();
@@ -1317,12 +1272,7 @@ async fn disconnect_aborts_active_fade() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
         std::thread::sleep(std::time::Duration::from_millis(300));
         // Connection drops by closing the stream
     });
@@ -1399,12 +1349,7 @@ async fn override_of_last_target_emits_terminal_event() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
-        stream
-            .write_all(&lv1_frame("/Channels", &channels_args()))
-            .unwrap();
+        send_initial_state(&mut stream, &channels_args());
         std::thread::sleep(std::time::Duration::from_millis(400));
         stream
             .write_all(&lv1_frame(

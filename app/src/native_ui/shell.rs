@@ -538,7 +538,7 @@ fn connection_presentation(connection: &AppConnectionState) -> (&'static str, u3
 
 fn console_display_name(connection: &AppConnectionState, host: Option<&str>) -> String {
     match connection {
-        AppConnectionState::Disconnected => "CONNECT CONSOLE".to_owned(),
+        AppConnectionState::Disconnected => "CONNECT".to_owned(),
         AppConnectionState::Connecting => host.unwrap_or("CONNECTING…").to_owned(),
         AppConnectionState::Connected => host.unwrap_or("CONNECTED CONSOLE").to_owned(),
     }
@@ -746,11 +746,15 @@ mod tests {
     fn console_display_name_is_actionable_while_offline() {
         assert_eq!(
             console_display_name(&AppConnectionState::Disconnected, None),
-            "CONNECT CONSOLE"
+            "CONNECT"
         );
         assert_eq!(
             console_display_name(&AppConnectionState::Disconnected, Some("Stale Console")),
-            "CONNECT CONSOLE"
+            "CONNECT"
+        );
+        assert_eq!(
+            console_display_name(&AppConnectionState::Connecting, None),
+            "CONNECTING…"
         );
         assert_eq!(
             console_display_name(&AppConnectionState::Connected, Some("FOH")),

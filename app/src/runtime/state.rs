@@ -103,6 +103,9 @@ impl AppStateSnapshot {
             }
             AppEvent::Lv1 { generation, event } if *generation == self.display.generation => {
                 match event {
+                    Lv1Event::Connecting => {
+                        replace_owned(&mut self.display.connection, AppConnectionState::Connecting)
+                    }
                     Lv1Event::Connected => {
                         replace_owned(&mut self.display.connection, AppConnectionState::Connected)
                     }

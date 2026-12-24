@@ -259,13 +259,17 @@ mod macos {
             window.click("open-connection", cx);
             window.render_frame(cx);
             let probes_after_open = latency_probes.lock().unwrap();
-            assert_eq!(probes_after_open.len(), probes_before_open + 2);
-            let current_probe = probes_after_open
-                .iter()
-                .rev()
-                .find(|(_, _, identity, _)| identity == &measured_identity)
-                .unwrap();
-            assert_ne!((current_probe.0, current_probe.1), (session_id, attempt_id));
+            assert_eq!(probes_after_open.len(), probes_before_open + 1);
+            assert_ne!(probes_after_open.last().unwrap().2, measured_identity);
+            assert_eq!(
+                window
+                    .find(format!(
+                        "select-system-{}",
+                        super::super::connection::identity_key(&measured_identity)
+                    ))
+                    .label(),
+                Some("FOH Console, Connected")
+            );
             drop(probes_after_open);
             let overlay = window.find("connection-focus-trap").bounds();
             let modal = window.find("connection-modal").bounds();

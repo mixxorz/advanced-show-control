@@ -28,11 +28,13 @@ Advanced Show Control searches for LV1 systems when it opens.
 
 ![The Connect to LV1 dialog lists available and unavailable systems.](assets/screenshots/connection-systems-found.png)
 
-1. Wait for your console to appear as **Available**. The dialog automatically checks each listed console and shows **Testing…**, its TCP connection time in milliseconds, or a failure.
+1. Wait for your console to appear as **Available**. The dialog checks available consoles and shows **Testing…**, the TCP connection time in milliseconds, or **Probe failed**. Hover over a failure for details.
 2. Select the console.
 3. Confirm that the top bar shows **Connected** and the correct console name.
 
-If the console appears as **Unavailable** or its automatic check fails, check the network connection and wait for discovery to update. You can reopen this window at any time by selecting the console name in the top bar; reopening starts fresh checks.
+**Connecting** means ASC is still waiting for the console to register the session and send its scene list. The timing check uses a separate TCP connection. ASC skips that check for the connected console and shows a dash instead.
+
+If the console appears as **Unavailable**, check the network connection and wait for discovery to update. To reopen this window, select **Connect** or the console name in the top bar.
 
 ## 3. Create a session
 

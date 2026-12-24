@@ -15,6 +15,7 @@ pub enum Lv1ActorError {
 
 #[derive(Debug, Clone)]
 pub enum Lv1Event {
+    Connecting,
     Connected,
     Disconnected {
         /// Human-readable cause (e.g. "ping timeout", "TCP error: ..."),

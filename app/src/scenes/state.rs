@@ -426,6 +426,10 @@ impl ScenesState {
         self.scene_list_tracking.suppressed_at(now)
     }
 
+    pub(crate) fn is_arming(&self) -> bool {
+        matches!(self.gate, RecallGate::Arming { .. })
+    }
+
     pub(crate) fn accepts_at(
         &mut self,
         current_scene: &SceneState,
