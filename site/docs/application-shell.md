@@ -8,7 +8,7 @@ The application shell keeps the controls you need during a show in one place: co
 
 The square burger button immediately before **Scenes** opens the session menu. Use the tabs to move between **Scenes**, **Cue Lists**, [**Vocals**](vocals.md), **Logs**, and **Settings**.
 
-The connection indicator shows a green, amber, or red dot beside **Connected**, **Connecting**, or **Offline**, respectively. Select the console-name button and its trailing arrow to open **Connect to LV1** or change consoles.
+The connection indicator shows a green, amber, or red dot beside **Connected**, **Connecting**, or **Offline**, respectively. Select **Connect** when offline or the console name when connected to open **Connect to LV1** or change consoles.
 
 If LV1 disconnects, the status changes to **Offline**. Open **Connect to LV1**, select the intended available console, and wait for **Connected** before recalling a scene.
 

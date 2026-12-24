@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::logging::UiLogEvent;
-use crate::projector::{AppLogEntry, AppViewState};
+use crate::projector::{AppConnectionState, AppLogEntry, AppViewState};
 use crate::runtime::AppStateSnapshot;
 
 pub const MAX_PROJECTOR_LOGS: usize = 200;
@@ -67,7 +67,16 @@ impl ProjectionCache {
         let state_version = self.state_version;
 
         AppViewState {
-            connection: state.display.connection.clone(),
+            // Registration can finish before the Scenes owner has installed its
+            // peers and reconciled this generation's initial list.
+            connection: match state.display.connection {
+                AppConnectionState::Connected
+                    if state.scenes.ready_generation != Some(state.display.generation) =>
+                {
+                    AppConnectionState::Connecting
+                }
+                _ => state.display.connection.clone(),
+            },
             discovered_lv1_systems: state.show.discovered_lv1_systems.clone(),
             connected_lv1_identity: state.show.connected_lv1_identity.clone(),
             current_scene: state.display.current_scene.clone(),
@@ -130,11 +139,47 @@ mod tests {
     }
 
     #[test]
+    fn connection_display_waits_for_this_generations_reconciled_scenes() {
+        let mut cache = ProjectionCache::new();
+        let bus = AppEventBus::default();
+        bus.publish_runtime_generation_changed(2);
+        bus.publish_lv1(2, Lv1Event::Connected);
+        let mut state = bus.state().borrow().clone();
+        for ready in [None, Some(1)] {
+            state.scenes.ready_generation = ready;
+            assert_eq!(
+                cache.build_snapshot(&state).connection,
+                AppConnectionState::Connecting
+            );
+        }
+        state.scenes.ready_generation = Some(2);
+        assert_eq!(
+            cache.build_snapshot(&state).connection,
+            AppConnectionState::Connected
+        );
+        state.display.connection = AppConnectionState::Disconnected;
+        assert_eq!(
+            cache.build_snapshot(&state).connection,
+            AppConnectionState::Disconnected
+        );
+    }
+
+    #[test]
     fn cache_projects_retained_lv1_scene_and_topology() {
         let mut cache = ProjectionCache::new();
         let event_bus = AppEventBus::default();
         let state = event_bus.state();
 
+        event_bus.publish_scenes(
+            0,
+            crate::scenes::ScenesEvent::StateChanged {
+                state: ScenesProjectionState {
+                    ready_generation: Some(0),
+                    ..Default::default()
+                },
+                persisted_scene_edit: false,
+            },
+        );
         event_bus.publish_lv1(0, Lv1Event::Connected);
         event_bus.publish_lv1(
             0,
@@ -347,6 +392,16 @@ mod tests {
         let mut cache = ProjectionCache::new();
         let event_bus = AppEventBus::default();
         let state = event_bus.state();
+        event_bus.publish_scenes(
+            0,
+            crate::scenes::ScenesEvent::StateChanged {
+                state: ScenesProjectionState {
+                    ready_generation: Some(0),
+                    ..Default::default()
+                },
+                persisted_scene_edit: false,
+            },
+        );
         event_bus.publish_lv1(0, Lv1Event::Connected);
         event_bus.publish_lv1(
             0,

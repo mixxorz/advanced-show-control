@@ -9,6 +9,20 @@ use crate::settings::{AppSettings, SettingsEvent};
 use crate::show::ShowState;
 use uuid::Uuid;
 
+fn publish_ready(events: &AppEventBus, generation: u64) {
+    events.publish_lv1(generation, Lv1Event::Connected);
+    events.publish_scenes(
+        generation,
+        ScenesEvent::StateChanged {
+            state: ScenesProjectionState {
+                ready_generation: Some(generation),
+                ..Default::default()
+            },
+            persisted_scene_edit: false,
+        },
+    );
+}
+
 struct ProjectorTest {
     events: AppEventBus,
     logs: broadcast::Sender<UiLogEvent>,
@@ -88,7 +102,7 @@ async fn projector_starts_from_latest_state_even_when_published_before_subscript
     state.show_file_name = "Seeded Show".into();
     events.publish(AppEvent::Show(state));
     events.publish_runtime_generation_changed(7);
-    events.publish_lv1(7, Lv1Event::Connected);
+    publish_ready(&events, 7);
     for (index, name) in [(1, "Earlier scene"), (2, "Latest scene")] {
         events.publish_lv1(
             7,
@@ -337,7 +351,7 @@ async fn changes_before_the_next_tick_are_coalesced_into_the_latest_snapshot() {
     test.events.publish(show_event(true));
     test.events.publish(show_event(false));
     test.events.publish(show_event(true));
-    test.events.publish_lv1(0, Lv1Event::Connected);
+    publish_ready(&test.events, 0);
     test.events.publish_fade(0, FadeEvent::FadeStarted);
 
     tokio::time::advance(PROJECTOR_INTERVAL - Duration::from_millis(1)).await;
@@ -358,7 +372,7 @@ async fn changes_before_the_next_tick_are_coalesced_into_the_latest_snapshot() {
 async fn operational_bus_overflow_does_not_reset_latest_display_state() {
     let mut test = ProjectorTest::new(AppEventBus::new(1));
     let mut operational_events = test.events.subscribe();
-    test.events.publish_lv1(0, Lv1Event::Connected);
+    publish_ready(&test.events, 0);
     assert_eq!(
         test.snapshot().await.connection,
         AppConnectionState::Connected
@@ -385,7 +399,7 @@ async fn operational_bus_overflow_does_not_reset_latest_display_state() {
 async fn generation_changes_clear_live_display_and_ignore_stale_facts() {
     let mut test = ProjectorTest::new(AppEventBus::default());
     test.events.publish(show_event(true));
-    test.events.publish_lv1(0, Lv1Event::Connected);
+    publish_ready(&test.events, 0);
     test.events.publish_lv1(
         0,
         Lv1Event::SceneChanged(SceneObservation {
@@ -416,7 +430,7 @@ async fn generation_changes_clear_live_display_and_ignore_stale_facts() {
     test.events.publish_lv1(0, Lv1Event::Connected);
     test.events.publish_fade(0, FadeEvent::FadeStarted);
     test.assert_no_snapshot().await;
-    test.events.publish_lv1(1, Lv1Event::Connected);
+    publish_ready(&test.events, 1);
     assert_eq!(
         test.snapshot().await.connection,
         AppConnectionState::Connected

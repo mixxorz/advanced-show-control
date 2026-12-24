@@ -251,12 +251,27 @@ impl ConnectionState {
     }
 }
 
+fn live_console(snapshot: &AppViewState) -> Option<&Lv1SystemIdentity> {
+    snapshot
+        .connected_lv1_identity
+        .as_ref()
+        .filter(|_| snapshot.connection == AppConnectionState::Connected)
+}
+
 pub(super) fn begin_automatic_latency_probes(
     state: &Rc<RefCell<ConnectionState>>,
-    systems: &[DiscoveredLv1System],
+    snapshot: &AppViewState,
     mut dispatch: impl FnMut(u64, u64, Lv1SystemIdentity),
 ) {
-    for (session_id, attempt_id, identity) in state.borrow_mut().reconcile_latency_probes(systems) {
+    // A second, short-lived TCP socket does not measure an established LV1 session.
+    let systems: Vec<_> = snapshot
+        .discovered_lv1_systems
+        .iter()
+        .filter(|system| !identities_match(&system.identity, live_console(snapshot)))
+        .cloned()
+        .collect();
+    for (session_id, attempt_id, identity) in state.borrow_mut().reconcile_latency_probes(&systems)
+    {
         dispatch(session_id, attempt_id, identity);
     }
 }
@@ -312,7 +327,7 @@ pub(super) fn render_connection_overlay<T: 'static>(
     let command_error = connection.command_error.clone();
     drop(connection);
 
-    let connected = snapshot.connected_lv1_identity.clone();
+    let connected = live_console(&snapshot);
     let rows = snapshot.discovered_lv1_systems.clone();
     let close_state = state.clone();
     let close_focus_restore = focus_restore.clone();
@@ -393,7 +408,7 @@ pub(super) fn render_connection_overlay<T: 'static>(
                 .children(rows.iter().map(|system| {
                     system_row(
                         system,
-                        connected.as_ref(),
+                        connected,
                         pending_identity.as_ref(),
                         latencies.get(&identity_key(&system.identity)),
                         state.clone(),
@@ -489,7 +504,7 @@ fn latency_text(latency: Option<&LatencyState>) -> String {
     match latency {
         None | Some(LatencyState::Pending { .. }) => "Testing…".to_string(),
         Some(LatencyState::Success(ms)) => format!("{ms} ms"),
-        Some(LatencyState::Error(error)) => format!("Failed: {error}"),
+        Some(LatencyState::Error(_)) => "Probe failed".to_string(),
     }
 }
 
@@ -498,10 +513,15 @@ fn system_accessibility_label(
     connection_status: &str,
     latency: Option<&LatencyState>,
 ) -> String {
-    format!(
-        "{display_name}, {connection_status}, latency {}",
-        latency_text(latency)
-    )
+    match latency {
+        Some(LatencyState::Error(error)) => {
+            format!("{display_name}, {connection_status}, latency probe failed: {error}")
+        }
+        _ => format!(
+            "{display_name}, {connection_status}, latency {}",
+            latency_text(latency)
+        ),
+    }
 }
 
 fn system_row(
@@ -538,8 +558,14 @@ fn system_row(
     } else {
         CONSOLE_SECONDARY
     };
-    let accessibility_label = system_accessibility_label(&display_name, status, latency);
-    let latency_text = latency_text(latency);
+    let (accessibility_label, latency_text) = if is_connected {
+        (format!("{display_name}, {status}"), "—".to_string())
+    } else {
+        (
+            system_accessibility_label(&display_name, status, latency),
+            latency_text(latency),
+        )
+    };
     let select_dispatcher = dispatcher.clone();
     let select_identity = identity.clone();
     let select_state = state;
@@ -568,6 +594,19 @@ fn system_row(
                 identity_key(&identity)
             )))
             .accessibility_label(accessibility_label)
+            .when_some(
+                latency.filter(|_| !is_connected),
+                |row, measurement| match measurement {
+                    LatencyState::Error(error) => {
+                        let error = error.clone();
+                        row.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(error.clone())
+                                .build(window, cx)
+                        })
+                    }
+                    _ => row,
+                },
+            )
             .disabled(unavailable || (!is_connected && pending.is_some()))
             .flex()
             .flex_1()
@@ -1005,7 +1044,7 @@ mod tests {
         assert_eq!(latency_text(Some(&LatencyState::Success(12))), "12 ms");
         assert_eq!(
             latency_text(Some(&LatencyState::Error("timed out".to_string()))),
-            "Failed: timed out"
+            "Probe failed"
         );
     }
 
@@ -1021,7 +1060,7 @@ mod tests {
                 "Available",
                 Some(&LatencyState::Error("timed out".to_string()))
             ),
-            "FOH, Available, latency Failed: timed out"
+            "FOH, Available, latency probe failed: timed out"
         );
     }
 
@@ -1047,11 +1086,10 @@ mod tests {
 
         impl Render for Harness {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let systems = self.snapshot.discovered_lv1_systems.clone();
                 let dispatcher = self.dispatcher.clone();
                 begin_automatic_latency_probes(
                     &self.state,
-                    &systems,
+                    &self.snapshot,
                     move |session_id, attempt_id, identity| {
                         dispatcher.probe_latency(session_id, attempt_id, identity, None);
                     },
@@ -1144,6 +1182,9 @@ mod tests {
             modal_focus.focus(window, cx);
             let harness = cx.new(|_| Harness {
                 snapshot: AppViewState {
+                    // Show retains the selected console across transport loss. The row
+                    // must be selectable again even with this stale identity.
+                    connected_lv1_identity: Some(console.clone()),
                     discovered_lv1_systems: vec![DiscoveredLv1System {
                         identity: console.clone(),
                         status: DiscoveredLv1Status::Available,
