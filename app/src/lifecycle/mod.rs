@@ -2550,6 +2550,141 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn startup_waits_for_registration_and_catalog_and_reconnects_with_a_fresh_list() {
+        use crate::lv1::{encode_frame, osc::OscArg};
+        use crate::projector::AppConnectionState;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut target = identity(Some("uuid"), Some("FOH"), "127.0.0.1");
+        target.port = listener.local_addr().unwrap().port();
+        let bus = AppEventBus::default();
+        let mut state = bus.state();
+        let lifecycle = lifecycle_for_test(bus);
+        let commands = crate::application::ApplicationCommandContext::new(
+            lifecycle.lifecycle.clone(),
+            lifecycle.show.clone(),
+            lifecycle.settings.clone(),
+            tokio::sync::broadcast::channel(8).0,
+        );
+        let startup = lifecycle.lifecycle.clone();
+        let connect = tokio::spawn(async move {
+            startup
+                .startup_auto_connect_with_discovered(
+                    target.clone(),
+                    &[DiscoveredLv1System {
+                        identity: target,
+                        status: DiscoveredLv1Status::Available,
+                    }],
+                )
+                .await
+        });
+        let ack = encode_frame("/handshake", &[OscArg::Int(1)]).unwrap();
+        let catalog = |name: &str| {
+            encode_frame(
+                "/Notify/SceneList",
+                &[OscArg::Int(1), OscArg::Int(1), OscArg::String(name.into())],
+            )
+            .unwrap()
+        };
+        let ping = encode_frame("/ping", &[OscArg::Int(7)]).unwrap();
+        let pong = encode_frame("/pong", &[OscArg::Int(7)]).unwrap();
+        for (name, first, last) in [
+            (
+                "Intro",
+                [
+                    ack.clone(),
+                    encode_frame("/Notify/SceneList", &[OscArg::Int(1)]).unwrap(),
+                ]
+                .concat(),
+                catalog("Intro"),
+            ),
+            ("Verse", catalog("Verse"), ack),
+        ] {
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(6), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            // A pong proves the preceding frames have been processed, without a timing guess.
+            stream
+                .write_all(&[first, ping.clone()].concat())
+                .await
+                .unwrap();
+            let mut incoming = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !incoming.ends_with(&pong) {
+                    assert_ne!(stream.read_buf(&mut incoming).await.unwrap(), 0);
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                state.borrow().display.connection,
+                AppConnectionState::Connecting
+            );
+            assert!(state.borrow().display.scenes.is_empty());
+            assert!(state.borrow().scenes.ready_generation.is_none());
+            if name == "Intro" {
+                assert!(!connect.is_finished());
+                assert!(state.borrow().show.connected_lv1_identity.is_none());
+            }
+
+            stream.write_all(&last).await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                state.wait_for(|s| {
+                    s.display.connection == AppConnectionState::Connected
+                        && s.scenes.ready_generation == Some(s.display.generation)
+                        && s.scenes
+                            .scene_configs
+                            .iter()
+                            .any(|scene| scene.scene_index == Some(1) && scene.scene_name == name)
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(state.borrow().display.scenes[0].name, name);
+            // Exercise the same command used by the Scenes tab, through the real TCP writer.
+            let id = state
+                .borrow()
+                .scenes
+                .scene_configs
+                .iter()
+                .find(|scene| scene.scene_index == Some(1))
+                .unwrap()
+                .internal_scene_id;
+            commands.recall_scene(id).await.unwrap();
+            let expected = encode_frame("/Set/CurSceneIndex", &[OscArg::Int(1)]).unwrap();
+            let mut wire = vec![0; expected.len()];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                stream.read_exact(&mut wire),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(wire, expected);
+            drop(stream);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                state.wait_for(|s| {
+                    s.display.connection == AppConnectionState::Disconnected
+                        && s.scenes.ready_generation.is_none()
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        connect.await.unwrap().unwrap();
+        lifecycle.disconnect_current_runtime().await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn connect_lv1_system_attempts_selected_identity() {
         let capture = crate::test_support::TracingCapture::new();

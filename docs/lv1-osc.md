@@ -56,6 +56,8 @@ Multiple framed OSC messages may be concatenated in one TCP write.
 | LV1 to client | `/ping`        | varies                     | Keepalive ping               |
 | Client to LV1 | `/pong`        | same as `/ping`            | Keepalive response           |
 
+ASC waits for both the registration acknowledgement and a complete `/Notify/SceneList` before publishing the initial scene library. Either can arrive first. An explicit zero count is a valid empty library. A missing or malformed list cannot authorize scene removal.
+
 LV1 drops the connection after a short timeout without pong responses.
 
 ## OSC argument notation

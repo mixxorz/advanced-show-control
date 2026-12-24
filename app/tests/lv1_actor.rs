@@ -12,6 +12,15 @@ fn make_lv1_frame(address: &str, args: &[OscArg]) -> Vec<u8> {
     encode_frame(address, args).unwrap()
 }
 
+fn register_empty_show(stream: &mut std::net::TcpStream) {
+    stream
+        .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
+        .unwrap();
+    stream
+        .write_all(&make_lv1_frame("/Notify/SceneList", &[OscArg::Int(0)]))
+        .unwrap();
+}
+
 fn build_and_spawn_actor(
     host: String,
     port: u16,
@@ -91,7 +100,8 @@ async fn actor_connects_and_emits_connected_event() {
     let port = listener.local_addr().unwrap().port();
 
     let server = tokio::task::spawn_blocking(move || {
-        let (_stream, _) = listener.accept().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        register_empty_show(&mut stream);
         std::thread::sleep(std::time::Duration::from_millis(200));
     });
 
@@ -99,18 +109,7 @@ async fn actor_connects_and_emits_connected_event() {
     let mut events = event_bus.subscribe();
     let _handle = build_and_spawn_actor("127.0.0.1".to_string(), port, event_bus, 0);
 
-    let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert!(matches!(
-        event,
-        AppEvent::Lv1 {
-            event: Lv1Event::Connected,
-            ..
-        }
-    ));
+    wait_for_connected(&mut events).await;
     server.await.unwrap();
 }
 
@@ -122,7 +121,8 @@ async fn actor_emits_disconnected_and_reconnects_when_server_closes() {
     let _server = tokio::task::spawn_blocking(move || {
         for i in 0..2 {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    register_empty_show(&mut stream);
                     if i == 0 {
                         drop(stream);
                     } else {
@@ -174,9 +174,7 @@ async fn actor_publishes_monotonic_scene_observations_and_recall_dispatch_bounda
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
+        register_empty_show(&mut stream);
         std::thread::sleep(std::time::Duration::from_millis(50));
         stream
             .write_all(&make_lv1_frame("/Notify/CurSceneIndex", &[OscArg::Int(3)]))
@@ -287,9 +285,7 @@ async fn actor_resets_scene_observation_sequence_after_reconnecting() {
             .zip([release_first_peer_rx, release_second_peer_rx])
         {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
-                .unwrap();
+            register_empty_show(&mut stream);
             std::thread::sleep(std::time::Duration::from_millis(50));
             stream
                 .write_all(&make_lv1_frame(
@@ -352,6 +348,52 @@ async fn actor_resets_scene_observation_sequence_after_reconnecting() {
 }
 
 #[tokio::test]
+async fn rejected_registration_never_exposes_an_early_catalog_or_reports_connected() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let bus = AppEventBus::default();
+    let mut events = bus.subscribe();
+    let _handle = build_and_spawn_actor(
+        "127.0.0.1".into(),
+        listener.local_addr().unwrap().port(),
+        bus,
+        0,
+    );
+    let (mut peer, _) = listener.accept().await.unwrap();
+    peer.write_all(
+        &[
+            make_lv1_frame("/Notify/SceneList", &[OscArg::Int(0)]),
+            make_lv1_frame("/handshake", &[OscArg::Int(0)]),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AppEvent::Lv1 {
+                    event: Lv1Event::Connecting,
+                    ..
+                } => (),
+                AppEvent::Lv1 {
+                    event: Lv1Event::Disconnected { reason },
+                    ..
+                } => {
+                    assert!(reason.contains("rejected registration"));
+                    break;
+                }
+                other => panic!("unexpected fact during failed registration: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn actor_distinguishes_unknown_scene_list_from_authoritative_empty() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -359,6 +401,9 @@ async fn actor_distinguishes_unknown_scene_list_from_authoritative_empty() {
     let (release_peer, peer_released) = oneshot::channel();
     let server = tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
+            .unwrap();
         scene_list_requested.blocking_recv().unwrap();
         stream
             .write_all(&make_lv1_frame("/Notify/SceneList", &[OscArg::Int(0)]))
@@ -369,14 +414,33 @@ async fn actor_distinguishes_unknown_scene_list_from_authoritative_empty() {
     let event_bus = AppEventBus::default();
     let mut events = event_bus.subscribe();
     let handle = build_and_spawn_actor("127.0.0.1".to_string(), port, event_bus, 7);
-    wait_for_connected(&mut events).await;
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        AppEvent::Lv1 {
+            event: Lv1Event::Connecting,
+            ..
+        }
+    ));
     let (reply, snapshot) = oneshot::channel();
     handle.send(Lv1Command::GetState { reply }).await.unwrap();
     let snapshot = snapshot.await.unwrap();
-    assert_eq!(snapshot.connection, ConnectionStatus::Connected);
+    assert_eq!(snapshot.connection, ConnectionStatus::Connecting);
     assert_eq!(snapshot.scene_list, None);
 
+    let (reply, recall) = oneshot::channel();
+    handle
+        .send(Lv1Command::RecallScene {
+            scene_index: 1,
+            reply: Some(reply),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recall.await.unwrap(),
+        Err(advanced_show_control::lv1::Lv1ActorError::NotConnected)
+    );
     send_scene_list.send(()).unwrap();
+    wait_for_connected(&mut events).await;
     let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
         .await
         .expect("actor did not publish the authoritative empty scene list")
@@ -547,9 +611,7 @@ async fn actor_ignores_invalid_or_inapplicable_channel_updates() {
 
     let server = tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
+        register_empty_show(&mut stream);
 
         let mut channels = vec![OscArg::Int(2)];
         for (name, channel, pan_mode) in [("Stereo", 0, 2), ("Mono", 1, 1)] {
@@ -771,6 +833,7 @@ async fn actor_sends_set_gain_while_waiting_for_input() {
         use std::io::Read;
 
         let (mut stream, _) = listener.accept().unwrap();
+        register_empty_show(&mut stream);
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
@@ -848,9 +911,7 @@ async fn actor_publishes_ping_sequence_facts_after_routing_pongs() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
-        stream
-            .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
+        register_empty_show(&mut stream);
         stream
             .write_all(&make_lv1_frame("/ping", &first_server_ping_args))
             .unwrap();
@@ -982,6 +1043,10 @@ async fn actor_resets_ping_sequence_after_reconnecting() {
                         ],
                     ))
                     .unwrap();
+            } else {
+                stream
+                    .write_all(&make_lv1_frame("/Notify/SceneList", &[OscArg::Int(0)]))
+                    .unwrap();
             }
             stream
                 .write_all(&make_lv1_frame("/ping", &ping_args))
@@ -1053,7 +1118,7 @@ async fn actor_resets_ping_sequence_after_reconnecting() {
     assert!(saw_first_scene_list);
     assert_eq!(sequences, vec![1, 1]);
     assert_eq!(snapshot.ping_sequence, 1);
-    assert_eq!(snapshot.scene_list, None);
+    assert_eq!(snapshot.scene_list, Some(vec![]));
 }
 
 #[tokio::test]
@@ -1104,9 +1169,7 @@ async fn actor_set_mute_returns_error_when_connection_drops_before_ack() {
 
     tokio::task::spawn_blocking(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
+        register_empty_show(&mut stream);
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(stream);
     });
@@ -1168,6 +1231,7 @@ async fn actor_flush_waits_for_successful_gain_and_mute_writes() {
         tokio::task::spawn_blocking(move || {
             use std::io::Read;
             let (mut stream, _) = listener.accept().unwrap();
+            register_empty_show(&mut stream);
             stream
                 .set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .unwrap();
@@ -1281,9 +1345,7 @@ async fn silent_server_disconnects_after_ping_timeout() {
         let (mut stream, _) = listener.accept().unwrap();
 
         // Send handshake so actor reaches Connected state
-        stream
-            .write_all(&make_lv1_frame("/handshake", &[OscArg::Int(1)]))
-            .unwrap();
+        register_empty_show(&mut stream);
 
         // Hold the connection open (go silent — no pings, no data)
         // until the test signals we're done
