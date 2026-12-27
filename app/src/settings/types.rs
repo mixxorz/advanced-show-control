@@ -1,3 +1,176 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct AppSettings {
+    pub automatically_check_for_updates: bool,
+    pub include_nightly_updates: bool,
+    pub auto_load_last_show_file: bool,
+    pub auto_save_sessions: bool,
+    pub keyboard_shortcuts: KeyboardShortcutSettings,
+    pub time_display: TimeDisplayFormat,
+    pub fader_override_sensitivity: u8,
+    pub enable_extensive_diagnostics: bool,
+    pub same_scene_recall_enabled: bool,
+    pub same_scene_recall_threshold_ms: u64,
+    pub asc_recall_interval_ms: u64,
+}
+
+/// @cc [owner:mixxorz,label:product] stable-settings-defaults
+/// Missing or newly introduced persisted fields MUST default to conservative application behavior:
+/// automatic loading/saving and extensive diagnostics off, 24-hour time, sensitivity 9,
+/// same-scene recall on with a 500 ms threshold, ASC recall interval 0 ms, and Space/C for Go/Cue.
+/// Automatic update checks MUST default on and experimental nightly updates off.
+/// Automatic checks MUST NOT imply automatic download, installation, or restart.
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            automatically_check_for_updates: true,
+            include_nightly_updates: false,
+            auto_load_last_show_file: false,
+            auto_save_sessions: false,
+            keyboard_shortcuts: KeyboardShortcutSettings::default(),
+            time_display: TimeDisplayFormat::TwentyFourHour,
+            fader_override_sensitivity: 9,
+            enable_extensive_diagnostics: false,
+            same_scene_recall_enabled: true,
+            same_scene_recall_threshold_ms: 500,
+            asc_recall_interval_ms: 0,
+        }
+    }
+}
+
+impl AppSettings {
+    /// @cc [owner:mixxorz,label:data-integrity] normalize-settings-boundaries
+    /// Normalization MUST clamp fader sensitivity to 1..=10, same-scene threshold to
+    /// 0..=5000 ms, and ASC recall interval to 0..=10,000 ms; canonicalize supported key labels;
+    /// uppercase single-scalar keys; and replace blank Go/Cue shortcuts with their respective
+    /// defaults while preserving their modifiers only when the key remains valid.
+    pub fn normalized(mut self) -> Self {
+        self.fader_override_sensitivity = self.fader_override_sensitivity.clamp(1, 10);
+        self.same_scene_recall_threshold_ms = self.same_scene_recall_threshold_ms.clamp(0, 5_000);
+        self.asc_recall_interval_ms = self.asc_recall_interval_ms.clamp(0, 10_000);
+        self.keyboard_shortcuts = self.keyboard_shortcuts.normalized();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct KeyboardShortcutSettings {
+    #[serde(default = "KeyboardShortcut::go_default")]
+    pub go: KeyboardShortcut,
+    #[serde(default = "KeyboardShortcut::cue_default")]
+    pub cue: KeyboardShortcut,
+}
+
+impl Default for KeyboardShortcutSettings {
+    fn default() -> Self {
+        Self {
+            go: KeyboardShortcut::go_default(),
+            cue: KeyboardShortcut::cue_default(),
+        }
+    }
+}
+
+impl KeyboardShortcutSettings {
+    fn normalized(self) -> Self {
+        Self {
+            go: self.go.normalized_or(KeyboardShortcut::go_default()),
+            cue: self.cue.normalized_or(KeyboardShortcut::cue_default()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct KeyboardShortcut {
+    pub key: String,
+    pub modifiers: KeyboardShortcutModifiers,
+}
+
+impl Default for KeyboardShortcut {
+    fn default() -> Self {
+        Self::go_default()
+    }
+}
+
+impl KeyboardShortcut {
+    fn go_default() -> Self {
+        Self {
+            key: "Space".to_string(),
+            modifiers: KeyboardShortcutModifiers::default(),
+        }
+    }
+
+    fn cue_default() -> Self {
+        Self {
+            key: "C".to_string(),
+            modifiers: KeyboardShortcutModifiers::default(),
+        }
+    }
+
+    fn normalized_or(mut self, fallback: Self) -> Self {
+        match normalize_key(&self.key) {
+            Some(key) => {
+                self.key = key;
+                self
+            }
+            None => fallback,
+        }
+    }
+}
+
+fn normalize_key(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if key.chars().count() == 1 {
+        return Some(key.to_uppercase());
+    }
+
+    let normalized = match key.to_ascii_lowercase().as_str() {
+        "space" => "Space",
+        "enter" => "Enter",
+        "escape" => "Escape",
+        "tab" => "Tab",
+        "backspace" => "Backspace",
+        "delete" => "Delete",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "arrowup" => "ArrowUp",
+        "arrowdown" => "ArrowDown",
+        "arrowleft" => "ArrowLeft",
+        "arrowright" => "ArrowRight",
+        _ => return Some(key.to_string()),
+    };
+    Some(normalized.to_string())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct KeyboardShortcutModifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TimeDisplayFormat {
+    TwelveHour,
+    #[default]
+    TwentyFourHour,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,177 +346,4 @@ mod tests {
         assert_eq!(settings.keyboard_shortcuts.cue.key, "C");
         assert!(!settings.enable_extensive_diagnostics);
     }
-}
-
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct AppSettings {
-    pub automatically_check_for_updates: bool,
-    pub include_nightly_updates: bool,
-    pub auto_load_last_show_file: bool,
-    pub auto_save_sessions: bool,
-    pub keyboard_shortcuts: KeyboardShortcutSettings,
-    pub time_display: TimeDisplayFormat,
-    pub fader_override_sensitivity: u8,
-    pub enable_extensive_diagnostics: bool,
-    pub same_scene_recall_enabled: bool,
-    pub same_scene_recall_threshold_ms: u64,
-    pub asc_recall_interval_ms: u64,
-}
-
-/// @cc [owner:mixxorz,label:product] stable-settings-defaults
-/// Missing or newly introduced persisted fields MUST default to conservative application behavior:
-/// automatic loading/saving and extensive diagnostics off, 24-hour time, sensitivity 9,
-/// same-scene recall on with a 500 ms threshold, ASC recall interval 0 ms, and Space/C for Go/Cue.
-/// Automatic update checks MUST default on and experimental nightly updates off.
-/// Automatic checks MUST NOT imply automatic download, installation, or restart.
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            automatically_check_for_updates: true,
-            include_nightly_updates: false,
-            auto_load_last_show_file: false,
-            auto_save_sessions: false,
-            keyboard_shortcuts: KeyboardShortcutSettings::default(),
-            time_display: TimeDisplayFormat::TwentyFourHour,
-            fader_override_sensitivity: 9,
-            enable_extensive_diagnostics: false,
-            same_scene_recall_enabled: true,
-            same_scene_recall_threshold_ms: 500,
-            asc_recall_interval_ms: 0,
-        }
-    }
-}
-
-impl AppSettings {
-    /// @cc [owner:mixxorz,label:data-integrity] normalize-settings-boundaries
-    /// Normalization MUST clamp fader sensitivity to 1..=10, same-scene threshold to
-    /// 0..=5000 ms, and ASC recall interval to 0..=10,000 ms; canonicalize supported key labels;
-    /// uppercase single-scalar keys; and replace blank Go/Cue shortcuts with their respective
-    /// defaults while preserving their modifiers only when the key remains valid.
-    pub fn normalized(mut self) -> Self {
-        self.fader_override_sensitivity = self.fader_override_sensitivity.clamp(1, 10);
-        self.same_scene_recall_threshold_ms = self.same_scene_recall_threshold_ms.clamp(0, 5_000);
-        self.asc_recall_interval_ms = self.asc_recall_interval_ms.clamp(0, 10_000);
-        self.keyboard_shortcuts = self.keyboard_shortcuts.normalized();
-        self
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct KeyboardShortcutSettings {
-    #[serde(default = "KeyboardShortcut::go_default")]
-    pub go: KeyboardShortcut,
-    #[serde(default = "KeyboardShortcut::cue_default")]
-    pub cue: KeyboardShortcut,
-}
-
-impl Default for KeyboardShortcutSettings {
-    fn default() -> Self {
-        Self {
-            go: KeyboardShortcut::go_default(),
-            cue: KeyboardShortcut::cue_default(),
-        }
-    }
-}
-
-impl KeyboardShortcutSettings {
-    fn normalized(self) -> Self {
-        Self {
-            go: self.go.normalized_or(KeyboardShortcut::go_default()),
-            cue: self.cue.normalized_or(KeyboardShortcut::cue_default()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct KeyboardShortcut {
-    pub key: String,
-    pub modifiers: KeyboardShortcutModifiers,
-}
-
-impl Default for KeyboardShortcut {
-    fn default() -> Self {
-        Self::go_default()
-    }
-}
-
-impl KeyboardShortcut {
-    fn go_default() -> Self {
-        Self {
-            key: "Space".to_string(),
-            modifiers: KeyboardShortcutModifiers::default(),
-        }
-    }
-
-    fn cue_default() -> Self {
-        Self {
-            key: "C".to_string(),
-            modifiers: KeyboardShortcutModifiers::default(),
-        }
-    }
-
-    fn normalized_or(mut self, fallback: Self) -> Self {
-        match normalize_key(&self.key) {
-            Some(key) => {
-                self.key = key;
-                self
-            }
-            None => fallback,
-        }
-    }
-}
-
-fn normalize_key(key: &str) -> Option<String> {
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    if key.chars().count() == 1 {
-        return Some(key.to_uppercase());
-    }
-
-    let normalized = match key.to_ascii_lowercase().as_str() {
-        "space" => "Space",
-        "enter" => "Enter",
-        "escape" => "Escape",
-        "tab" => "Tab",
-        "backspace" => "Backspace",
-        "delete" => "Delete",
-        "home" => "Home",
-        "end" => "End",
-        "pageup" => "PageUp",
-        "pagedown" => "PageDown",
-        "arrowup" => "ArrowUp",
-        "arrowdown" => "ArrowDown",
-        "arrowleft" => "ArrowLeft",
-        "arrowright" => "ArrowRight",
-        _ => return Some(key.to_string()),
-    };
-    Some(normalized.to_string())
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct KeyboardShortcutModifiers {
-    pub shift: bool,
-    pub control: bool,
-    pub alt: bool,
-    pub meta: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum TimeDisplayFormat {
-    TwelveHour,
-    #[default]
-    TwentyFourHour,
 }
