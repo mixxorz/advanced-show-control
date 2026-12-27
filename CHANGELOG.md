@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v4] - 2026-12-27
+
+### Added
+
+- Use **Vocals** to assign a lead mic per song and set lead and backing levels across several scenes. Mics use LV1 input names. **Push** updates stored levels in your ASC session without moving live faders.
+
+### Changed
+
+- Search by name or number when linking a missing scene. Once LV1 confirms its scene list, ASC clears empty unlinked entries and keeps scenes with fade settings, stored values, scope selections, cues or vocal leads.
+- **Check for Updates** now shows progress, release notes and restart options in one window. A small orange dot on the menu opens it directly. You choose when to download and restart.
+
+### Fixed
+
+- ASC waits for LV1 to confirm registration and send its scene list before showing **Connected**. The **Connect** window now reflects the live session and skips the extra TCP test for the connected console.
+- Fixed a missed fade on the first recall after opening a session. ASC still ignores unsolicited startup notifications.
+
 ## [v3] - 2026-12-06
 
 ### Added
