@@ -6,7 +6,7 @@ Use **Settings** to change window appearance, recall behavior, shortcuts, and di
 
 ## Window focus
 
-**Dim window when unfocused** is on by default. When another window becomes active, ASC dims the workspace and shows **WINDOW NOT FOCUSED**. The bottom status strip stays at full brightness. Return to ASC before using GO or CUE shortcuts. Turning this setting off hides the warning and dimming without changing how shortcuts work.
+**Dim window when unfocused** is on by default. When another window becomes active, ASC dims the entire window, including the bottom status strip, and shows **WINDOW NOT FOCUSED** in the center. Return to ASC before using GO or CUE shortcuts. Turning this setting off hides the warning and dimming without changing how shortcuts work.
 
 ## Active in v2
 

@@ -97,9 +97,12 @@ fn window_activation_tracks_the_os_not_in_app_focus(cx: &mut gpui_kit::TestAppCo
     });
     window_cx.deactivate_window();
     frame(cx, |w, cx| {
-        assert!(
-            w.find("window-not-focused").bounds().bottom() < w.find("bottom-status").bounds().top()
-        );
+        let overlay = w.find("inactive-window-overlay").bounds();
+        assert_eq!(overlay.origin, point(px(0.), px(0.)));
+        assert_eq!(overlay.size, w.viewport_size());
+        let notice = w.find("window-not-focused").bounds();
+        assert!((notice.center().x - overlay.center().x).abs() <= px(0.5));
+        assert!((notice.center().y - overlay.center().y).abs() <= px(0.5));
         // The decoration must not consume pointer input on re-entry.
         w.click("tab-Settings", cx);
     });

@@ -27,8 +27,6 @@ use super::theme::{
 use super::vocals::VocalsView;
 use super::{CommandDispatcher, MainTab};
 
-const STATUS_HEIGHT: f32 = 72.;
-
 type OpenConnection = dyn Fn(&mut Window, &mut gpui_kit::App);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -397,20 +395,17 @@ impl Render for AppShell {
     }
 }
 
-// Leave the live status strip undimmed. No focus handle, occlusion or input handlers.
+// Keep the full-window notice visual only. No focus handle, occlusion or input handlers.
 pub(super) fn inactive_window_notice() -> impl IntoElement {
     div()
+        .id("inactive-window-overlay")
+        .test_support()
         .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom(px(STATUS_HEIGHT))
-        .mb_3()
+        .inset_0()
         .bg(rgb(0x000000).opacity(0.42))
         .flex()
         .justify_center()
-        .items_end()
-        .pb_5()
+        .items_center()
         .child(
             div()
                 .id("window-not-focused")
@@ -464,7 +459,7 @@ fn bottom_status(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEleme
         .test_support()
         .mx_3()
         .mb_3()
-        .h(px(STATUS_HEIGHT))
+        .h(px(72.))
         .flex()
         .items_stretch()
         .border_1()
