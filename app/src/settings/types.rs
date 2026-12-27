@@ -8,6 +8,7 @@ pub struct AppSettings {
     pub include_nightly_updates: bool,
     pub auto_load_last_show_file: bool,
     pub auto_save_sessions: bool,
+    pub dim_window_when_unfocused: bool,
     pub keyboard_shortcuts: KeyboardShortcutSettings,
     pub time_display: TimeDisplayFormat,
     pub fader_override_sensitivity: u8,
@@ -30,6 +31,7 @@ impl Default for AppSettings {
             include_nightly_updates: false,
             auto_load_last_show_file: false,
             auto_save_sessions: false,
+            dim_window_when_unfocused: true,
             keyboard_shortcuts: KeyboardShortcutSettings::default(),
             time_display: TimeDisplayFormat::TwentyFourHour,
             fader_override_sensitivity: 9,
@@ -183,6 +185,7 @@ mod tests {
         assert!(!settings.include_nightly_updates);
         assert!(!settings.auto_load_last_show_file);
         assert!(!settings.auto_save_sessions);
+        assert!(settings.dim_window_when_unfocused);
         assert_eq!(settings.keyboard_shortcuts.go.key, "Space");
         assert_eq!(settings.keyboard_shortcuts.cue.key, "C");
         assert_eq!(settings.time_display, TimeDisplayFormat::TwentyFourHour);

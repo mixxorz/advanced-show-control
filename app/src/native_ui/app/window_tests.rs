@@ -6,21 +6,23 @@ use crate::projector::{AppConnectionState, projection_channel};
 use crate::runtime::events::AppEventBus;
 use crate::updates::{UpdateState, UpdatesCommand};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{point, px, size};
+use gpui_kit::{ScrollDelta, point, px, size};
 
-#[gpui_kit::test]
-fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::TestAppContext) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _entered = runtime.enter();
+struct TestApp {
+    handle: gpui_kit::WindowHandle<Root>,
+    events: mpsc::UnboundedSender<UiEvent>,
+    requests: mpsc::Receiver<UpdatesCommand>,
+    _show: crate::show::ShowActorTask,
+    _settings: mpsc::Receiver<crate::settings::SettingsCommand>,
+}
+
+fn open_app(cx: &mut gpui_kit::TestAppContext, runtime: &tokio::runtime::Runtime) -> TestApp {
     let bus = AppEventBus::default();
-    let (show, _task, peers, lockout) = crate::show::build_show_actor(bus.clone());
-    let (settings, _settings) = mpsc::channel(8);
+    let (show, show_task, peers, lockout) = crate::show::build_show_actor(bus.clone());
+    let (settings, settings_rx) = mpsc::channel(8);
     let lifecycle = AppLifecycle::new(bus, show.clone(), peers, lockout, settings.clone());
     let (logs, _) = tokio::sync::broadcast::channel(8);
-    let (updates, mut requests) = mpsc::channel(8);
+    let (updates, requests) = mpsc::channel(8);
     let commands = ApplicationCommandContext::new(lifecycle, show, settings, logs)
         .with_updates(updates, Default::default());
     let (events, receiver) = ui_event_channel();
@@ -53,6 +55,92 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         });
         Root::new(app, window, cx)
     });
+    TestApp {
+        handle,
+        events,
+        requests,
+        _show: show_task,
+        _settings: settings_rx,
+    }
+}
+
+#[gpui_kit::test]
+fn window_activation_tracks_the_os_not_in_app_focus(cx: &mut gpui_kit::TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let app = open_app(cx, &runtime);
+    let TestApp { handle, events, .. } = app;
+    let mut window_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    let frame = |cx: &mut gpui_kit::TestAppContext, action: fn(&mut Window, &mut gpui_kit::App)| {
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            action(window, cx);
+        })
+        .unwrap();
+    };
+    let activate = |w: &mut Window, _: &mut gpui_kit::App| w.activate_window();
+    frame(cx, activate);
+    frame(cx, |w, cx| {
+        w.find("connection-focus-trap");
+        assert!(w.try_find("window-not-focused").is_none());
+        w.press("escape", cx);
+    });
+    frame(cx, |w, cx| {
+        w.click("session-menu", cx);
+        w.find("popup-menu");
+        assert!(w.try_find("window-not-focused").is_none());
+        w.press("escape", cx);
+    });
+    window_cx.deactivate_window();
+    frame(cx, |w, cx| {
+        assert!(
+            w.find("window-not-focused").bounds().bottom() < w.find("bottom-status").bounds().top()
+        );
+        // The decoration must not consume pointer input on re-entry.
+        w.click("tab-Settings", cx);
+    });
+    frame(cx, |w, _| {
+        w.find("dim-window-when-unfocused");
+    });
+    frame(cx, activate);
+    frame(cx, |w, _| {
+        assert!(w.try_find("window-not-focused").is_none())
+    });
+    window_cx.deactivate_window();
+    for (version, enabled) in [(1, false), (2, true)] {
+        let mut snapshot = AppViewState {
+            state_version: version,
+            ..Default::default()
+        };
+        snapshot.settings.dim_window_when_unfocused = enabled;
+        events.send(UiEvent::Snapshot(Box::new(snapshot))).unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.try_find("window-not-focused").is_some(), enabled);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let app = open_app(cx, &runtime);
+    let TestApp {
+        handle,
+        events,
+        mut requests,
+        ..
+    } = app;
     let mut version = 0;
     let mut project = |status, percent| {
         version += 1;
@@ -224,6 +312,11 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         w.click("tab-Settings", cx);
     });
     frame(cx, |w, cx| {
+        w.scroll(
+            "settings-view",
+            ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            cx,
+        );
         w.click("settings-updates", cx);
     });
     frame(cx, |w, _| {

@@ -1,8 +1,12 @@
 # Settings
 
-Use **Settings** to change same-scene recall behavior, shortcuts, and diagnostic detail available in v2. If a setting cannot be saved, the screen restores the last confirmed value and shows an error.
+Use **Settings** to change window appearance, recall behavior, shortcuts, and diagnostic detail. If a setting cannot be saved, the screen restores the last confirmed value and shows an error.
 
 ![The Settings screen.](assets/screenshots/settings.png)
+
+## Window focus
+
+**Dim window when unfocused** is on by default. When another window becomes active, ASC dims the workspace and shows **WINDOW NOT FOCUSED**. The bottom status strip stays at full brightness. Return to ASC before using GO or CUE shortcuts. Turning this setting off hides the warning and dimming without changing how shortcuts work.
 
 ## Active in v2
 

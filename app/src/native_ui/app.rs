@@ -175,6 +175,8 @@ impl AppRoot {
             )
         });
 
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         Self::spawn_event_pump(ui_events, cx);
         Self::spawn_discovery_refresh(dispatcher.clone(), connection.clone(), cx);
 
@@ -247,6 +249,11 @@ impl AppRoot {
                     return;
                 }
                 let previous = self.latest_snapshot.borrow();
+                if previous.settings.dim_window_when_unfocused
+                    != snapshot.settings.dim_window_when_unfocused
+                {
+                    cx.notify();
+                }
                 if previous.updates != snapshot.updates
                     || previous.settings.include_nightly_updates
                         != snapshot.settings.include_nightly_updates
@@ -1084,6 +1091,15 @@ impl Render for AppRoot {
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
+            .when(
+                !window.is_window_active()
+                    && self
+                        .latest_snapshot
+                        .borrow()
+                        .settings
+                        .dim_window_when_unfocused,
+                |root| root.child(super::shell::inactive_window_notice()),
+            )
     }
 }
 
@@ -1175,4 +1191,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod update_tests;
+mod window_tests;
