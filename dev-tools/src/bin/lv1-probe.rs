@@ -1755,7 +1755,7 @@ async fn run_vegas(host: Option<String>, port: Option<u16>, timeout_ms: u64) -> 
     original.sort_by_key(|ch| (ch.group, ch.channel));
     println!("[vegas] captured {} faders", original.len());
 
-    let mut cancellation = Box::pin(async {
+    let mut cancellation = std::pin::pin!(async {
         let _ = tokio::signal::ctrl_c().await;
     });
     if mute_vegas_channels_until_cancelled(&lv1, &original, cancellation.as_mut()).await?
@@ -2460,7 +2460,7 @@ mod tests {
             cancel_tx: tokio::sync::Mutex::new(Some(cancel_tx)),
             ..Default::default()
         };
-        let mut cancellation = Box::pin(async move {
+        let mut cancellation = std::pin::pin!(async move {
             let _ = cancel_rx.await;
         });
 
@@ -2492,7 +2492,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut never_cancelled = Box::pin(std::future::pending());
+        let mut never_cancelled = std::pin::pin!(std::future::pending());
         let error =
             mute_vegas_channels_until_cancelled(&lv1, &vegas_channels(), never_cancelled.as_mut())
                 .await
