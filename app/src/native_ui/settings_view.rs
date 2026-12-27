@@ -600,6 +600,14 @@ impl Render for SettingsView {
                             this.update(cx, |s| s.auto_save_sessions = *checked)
                         }),
                     ))
+                    .child(self.toggle_row(
+                        "dim-window-when-unfocused",
+                        "Dim window when unfocused",
+                        settings.dim_window_when_unfocused,
+                        cx.listener(|this, checked, _, cx| {
+                            this.update(cx, |s| s.dim_window_when_unfocused = *checked)
+                        }),
+                    ))
                     .child(setting_row(
                         "Time display",
                         div()
@@ -944,7 +952,9 @@ mod tests {
     use super::*;
 
     #[gpui_kit::test]
-    fn updater_switches_dispatch_complete_settings_replacements(cx: &mut gpui_kit::TestAppContext) {
+    fn settings_switches_dispatch_complete_settings_replacements(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         use crate::settings::{SettingsCommand, SettingsCommandResult};
         use gpui_kit::component::Root;
         use gpui_kit::test::TestWindowExt as _;
@@ -992,22 +1002,25 @@ mod tests {
             });
             Root::new(view, window, cx)
         });
-        for (id, label, automatic, nightly) in [
+        for (id, label, automatic, nightly, dim) in [
             (
                 "automatically-check-for-updates",
                 "Automatically check for updates",
                 false,
                 false,
+                true,
             ),
             (
                 "include-nightly-updates",
                 "Include nightly updates",
                 false,
                 true,
+                true,
             ),
             (
                 "automatically-check-for-updates",
                 "Automatically check for updates",
+                true,
                 true,
                 true,
             ),
@@ -1015,6 +1028,14 @@ mod tests {
                 "include-nightly-updates",
                 "Include nightly updates",
                 true,
+                false,
+                true,
+            ),
+            (
+                "dim-window-when-unfocused",
+                "Dim window when unfocused",
+                true,
+                false,
                 false,
             ),
         ] {
@@ -1036,6 +1057,7 @@ mod tests {
             let mut expected = original.clone();
             expected.automatically_check_for_updates = automatic;
             expected.include_nightly_updates = nightly;
+            expected.dim_window_when_unfocused = dim;
             assert_eq!(settings, expected);
             reply
                 .send(Ok(SettingsCommandResult { changed: true }))

@@ -354,6 +354,7 @@ mod tests {
 
         let settings = get_settings(&handle).await;
         assert!(settings.auto_save_sessions);
+        assert!(settings.dim_window_when_unfocused);
         assert_eq!(settings.keyboard_shortcuts.go.key, "Space");
         assert_eq!(settings.keyboard_shortcuts.cue.key, "K");
         assert_eq!(settings.fader_override_sensitivity, 9);
@@ -375,6 +376,7 @@ mod tests {
             .send(SettingsCommand::ReplaceSettings {
                 settings: AppSettings {
                     auto_save_sessions: true,
+                    dim_window_when_unfocused: false,
                     fader_override_sensitivity: 99,
                     same_scene_recall_threshold_ms: 9_999,
                     asc_recall_interval_ms: 10_100,
@@ -393,6 +395,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["autoSaveSessions"], true);
+        assert_eq!(saved["dimWindowWhenUnfocused"], false);
+        let (_, _, reloaded) = build_settings_actor(dir.clone(), AppEventBus::default());
+        assert!(!reloaded.dim_window_when_unfocused);
         assert_eq!(saved["faderOverrideSensitivity"], 10);
         assert_eq!(saved["sameSceneRecallThresholdMs"], 5_000);
         assert_eq!(saved["ascRecallIntervalMs"], 10_000);

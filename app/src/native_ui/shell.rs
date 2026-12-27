@@ -395,6 +395,32 @@ impl Render for AppShell {
     }
 }
 
+// Keep the full-window notice visual only. No focus handle, occlusion or input handlers.
+pub(super) fn inactive_window_notice() -> impl IntoElement {
+    div()
+        .id("inactive-window-overlay")
+        .test_support()
+        .absolute()
+        .inset_0()
+        .bg(rgb(0x000000).opacity(0.42))
+        .flex()
+        .justify_center()
+        .items_center()
+        .child(
+            div()
+                .id("window-not-focused")
+                .test_support()
+                .px_5()
+                .py_2()
+                .rounded_sm()
+                .bg(rgb(STATUS_WARNING))
+                .text_color(rgb(CONSOLE_BG))
+                .text_xl()
+                .font_semibold()
+                .child("WINDOW NOT FOCUSED"),
+        )
+}
+
 /// @cc [owner:mixxorz,label:safety;product] go-submission-guard
 /// GO MUST be disabled during a pending session action, without a resolvable cued scene, or when
 /// eight GO commands are unsettled, but

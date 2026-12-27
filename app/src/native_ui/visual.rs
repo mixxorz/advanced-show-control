@@ -141,6 +141,10 @@ mod macos {
             })
             .context("failed to open native visual test window")?;
 
+        // Headless windows start inactive. Exercise the ordinary, focused presentation.
+        cx.update_window(window.into(), |_, window, _| window.activate_window())?;
+        cx.run_until_parked();
+
         let mut offline = reference_snapshot(u64::MAX - 7, false);
         offline.connection = AppConnectionState::Disconnected;
         offline.connected_lv1_identity = None;
@@ -444,6 +448,7 @@ mod macos {
             if selector == "tab-Settings" {
                 cx.update_window(window.into(), |_, window, cx| {
                     window.render_frame(cx);
+                    window.find("dim-window-when-unfocused");
                     assert!(window.try_find("sensitivity").is_some());
                     assert!(window.try_find("same-scene-threshold").is_some());
                     assert!(window.try_find("asc-recall-interval").is_some());
