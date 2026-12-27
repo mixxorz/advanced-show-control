@@ -1,0 +1,69 @@
+name: Product website
+
+on:
+  pull_request:
+    paths: ['website/**', '.github/workflows/website.yml']
+  push:
+    branches: [main]
+    paths: ['website/**', '.github/workflows/website.yml']
+  workflow_run:
+    workflows: [Release, Nightly Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Build the static product page
+        working-directory: website
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asc-website
+          path: website/dist
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Share the branch with mike, including when a release updates both sites.
+    concurrency:
+      group: documentation-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: gh-pages
+      - uses: actions/download-artifact@v4
+        with:
+          name: asc-website
+          path: product
+      - name: Publish only the landing page and its assets
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -r --ignore-unmatch -- _astro asc
+          mv product/index.html product/_astro product/asc .
+          git add -- index.html _astro asc
+          git diff --cached --quiet && exit 0
+          git commit -m "Publish ASC website from ${GITHUB_SHA}"
+          git push origin HEAD:gh-pages

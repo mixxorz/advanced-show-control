@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+@theme {
+  --color-accent: #ff921c;
+  --color-muted: #adb1ba;
+  --color-line: #2b2e34;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+}
+
+@layer base {
+  :root { color-scheme: dark; }
+  :focus-visible { outline: 3px solid #ffb156; outline-offset: 3px; }
+  button:enabled { cursor: pointer; }
+  h2 { @apply text-xl font-semibold tracking-tight; }
+  a:hover { text-decoration: underline; }
+}
+
+@layer components {
+  .download {
+    @apply inline-flex items-center justify-center gap-2 rounded-full bg-accent px-3 sm:px-5 py-3 text-sm font-semibold leading-5 text-black hover:bg-[#ffac4f] hover:no-underline;
+  }
+  .arrow {
+    @apply grid size-10 place-items-center rounded-full border border-[#41454d] bg-[#1a1c20] text-white enabled:hover:border-accent disabled:opacity-40;
+  }
+  .gallery {
+    @apply flex snap-x snap-mandatory gap-4 overflow-x-auto;
+    scrollbar-width: none;
+  }
+  .gallery a:focus-visible { outline-offset: -4px; border-radius: 12px; }
+  dialog { margin: auto; max-width: min(96vw, 1250px); }
+  dialog::backdrop { background: rgb(0 0 0 / .86); }
+  body:has(dialog[open]) { overflow: hidden; }
+}

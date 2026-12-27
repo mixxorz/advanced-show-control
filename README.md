@@ -7,7 +7,7 @@ or the Waves eMotion LV1 product team. Waves, eMotion, and LV1 are trademarks of
 their respective owners. This software and documentation are provided without
 warranty; use them at your own risk.
 
-Advanced Show Control is a native Rust desktop application built with GPUI Kit. It supports macOS 15 or newer and Windows 10 or newer. LV1 networking, fades, persistence, and other asynchronous work run on a dedicated Tokio runtime; GPUI owns the native event loop and rendering. The repository has no JavaScript frontend or Tauri host.
+Advanced Show Control is a native Rust desktop application built with GPUI Kit. It supports macOS 15 or newer and Windows 10 or newer. LV1 networking, fades, persistence, and other asynchronous work run on a dedicated Tokio runtime; GPUI owns the native event loop and rendering. The desktop app has no JavaScript frontend or Tauri host.
 
 ## Repository Layout
 
@@ -15,6 +15,7 @@ Advanced Show Control is a native Rust desktop application built with GPUI Kit. 
 - `dev-tools/`: separate non-publishable crate containing the hardware-smoke and LV1 probe CLIs.
 - `docs/`: engineering and architecture documentation.
 - `site/`: published user manual.
+- [`website/`](website/README.md): standalone Astro product page.
 
 ## Development Tooling
 
@@ -98,7 +99,7 @@ make docs-serve
 Run `make docs-install` to install or refresh the documentation dependencies
 without building the site.
 
-The published manual is available at https://mitchel.me/advanced-show-control/.
+The [product page](https://mitchel.me/advanced-show-control/) links to the [stable manual](https://mitchel.me/advanced-show-control/stable/).
 `stable` is the latest numbered release documentation, while `latest` tracks the current `main` branch.
 
 ## License
