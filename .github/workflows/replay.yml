@@ -4,63 +4,46 @@ on:
     branches: [codex/windows-discovery-replay]
 permissions:
   contents: read
+  actions: read
 jobs:
   replay:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Compare installed Windows builds on one disposable runner
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52742110860
+          name: release-windows
+          path: packages
+      - name: Run the packaged ASC against a separate multicast sender
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $base = 'https://github.com/mixxorz/advanced-show-control/releases/download'
-          $root = "$env:LOCALAPPDATA\com.advancedshowcontrol.app"
-          $app = "$root\current\advanced-show-control.exe"
-          $packages = "$root\packages"
-          function Warmup-Release($tag, $name, $hash) {
-            $dest = "$env:RUNNER_TEMP\$name"
-            Invoke-WebRequest "$base/$tag/$name" -OutFile $dest
-            if ((Get-FileHash $dest).Hash -ne $hash) { throw "hash mismatch: $tag" }
-            return $dest
-          }
-          function Test-Discovery($tag, $path) {
-            Write-Host "$tag $(Get-Date -Format o) $path"
-            Get-FileHash $path | Format-List
-            $p = Get-Process advanced-show-control -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (!$p) { $p = Start-Process $path -PassThru }
-            Write-Host "$($p.Id) $($p.Path) UI $($p.MainWindowTitle)"
-            python scripts/discovery-replay.py
-            if ($LASTEXITCODE -ne 0) { throw 'could not observe discovery' }
-            $p.Refresh()
-            Write-Host "UI $($p.MainWindowTitle)"
-            $matchesASC = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object Program -like '*advanced*show*control*')
-            Write-Host "Matching firewall app filters: $($matchesASC.Count)"
-            if (!$p.HasExited) { $null=$p.CloseMainWindow(); if (!$p.WaitForExit(4000)) { $p.Kill() } }
-          }
-          $setup = Warmup-Release nightly-2026-12-25 Advanced-Show-Control_nightly-2026-12-25_Windows_x64_Setup.exe b88e78a9ef32dabf1bf705189c819cae2461c8e577fd897702f34a549dd69f75
-          $nightly = Warmup-Release nightly-2026-12-28 com.advancedshowcontrol.app-13.37.43799-win-x64-nightly-full.nupkg D3B76E1E3FB035926FB42552A5ADD6F3C8684273F558957F2C7C86798644162E
-          $stable = Warmup-Release v4 com.advancedshowcontrol.app-13.36.38078-win-x64-stable-full.nupkg BBAFDB06FCC075769B7E27797548EDCEFE13EDA8C3A1425DDA327198E9357255
-          Get-NetFirewallProfile | Format-Table Name,Enabled,DefaultInboundAction
+          $ErrorActionPreference = 'Stop'
+          $portable = Get-ChildItem packages -Filter '*Windows_x64.zip'
+          Expand-Archive -LiteralPath $portable.FullName -DestinationPath "$env:RUNNER_TEMP\ASC"
+          $app = "$env:RUNNER_TEMP\ASC\current\advanced-show-control.exe"
+          Get-FileHash $app | Format-List
           $cfg = "$env:APPDATA\com.advancedshowcontrol.app"
           New-Item -ItemType Directory -Force -Path $cfg | Out-Null
-          '{"includeNightlyUpdates":true,"automaticallyCheckForUpdates":false,"lastConnectedLv1":{"uuid":"other","host":"Other","address":"127.0.0.1","port":50492}}' | Set-Content "$cfg\settings.json"
-          $installer = Start-Process $setup -ArgumentList '--silent' -PassThru
-          if (!$installer.WaitForExit(40000)) { throw 'installer timeout' }
-          Write-Host "Setup exit code $($installer.ExitCode)"
-          Test-Discovery 'Dec25' $app
-          Copy-Item $nightly $packages
-          $pkg=Join-Path $packages (Split-Path $nightly -Leaf)
-          & "$root\Update.exe" apply --package "$pkg" --root "$root" --packageDir "$packages" --silent
-          Start-Sleep 3
-          Test-Discovery 'Dec28' $app
-          Expand-Archive -LiteralPath $stable -DestinationPath "$env:RUNNER_TEMP\stable"
-          Test-Discovery 'v4 extracted' "$env:RUNNER_TEMP\stable\lib\app\advanced-show-control.exe"
-      - name: Inspect test diagnostics
-        if: always()
-        shell: pwsh
-        run: |
-          Get-ChildItem "$env:APPDATA\com.advancedshowcontrol.app\logs" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 6 }
-          Get-ChildItem "$env:LOCALAPPDATA\com.advancedshowcontrol.app" -ErrorAction SilentlyContinue
+          '{"enableExtensiveDiagnostics":true,"includeNightlyUpdates":true,"automaticallyCheckForUpdates":false,"lastConnectedLv1":{"uuid":"other","host":"Other","address":"127.0.0.1","port":50492}}' | Set-Content "$cfg\settings.json"
+          Get-NetAdapter | Format-Table ifIndex,Name,Status
+          $ips = @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.InterfaceIndex -in @(Get-NetAdapter | Where-Object Status -eq Up | ForEach-Object ifIndex) } | Select-Object -ExpandProperty IPAddress)
+          if (!$ips.Count) { throw 'No active IPv4 addresses' }
+          foreach ($trial in 1..2) {
+            Write-Host "Starting ASC trial $trial"
+            $p = Start-Process $app -PassThru
+            Start-Sleep -Seconds 3
+            $p.Refresh()
+            Write-Host "UI $($p.MainWindowTitle)"
+            netsh interface ipv4 show joins | Select-String 'Interface|225\.1\.1\.1'
+            if (!(Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $p.Id -ErrorAction SilentlyContinue)) {throw 'ASC socket not open'}
+            python scripts/discovery-replay.py @ips
+            if ($LASTEXITCODE) { throw 'discovery failed' }
+            $null=$p.CloseMainWindow()
+            if (!$p.WaitForExit(6000)) {throw 'ASC did not close normally'}
+            Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery_join' | ForEach-Object { $_.Line }
+          }
