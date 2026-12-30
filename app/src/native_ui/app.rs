@@ -1,3 +1,4 @@
+mod activation;
 mod software_updates;
 use software_updates::UpdateRequest;
 
@@ -129,6 +130,11 @@ impl AppRoot {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let initial = AppViewState::default();
+        #[cfg(windows)]
+        activation::configure_windows_activation(
+            window,
+            initial.settings.dim_window_when_unfocused,
+        );
         let connection = Rc::new(RefCell::new(ConnectionState::startup()));
         let connection_focus = cx.focus_handle();
         let connection_return_focus = Rc::new(RefCell::new(Some(focus.clone())));
@@ -235,6 +241,11 @@ impl AppRoot {
                 if previous.settings.dim_window_when_unfocused
                     != snapshot.settings.dim_window_when_unfocused
                 {
+                    #[cfg(windows)]
+                    activation::configure_windows_activation(
+                        window,
+                        snapshot.settings.dim_window_when_unfocused,
+                    );
                     cx.notify();
                 }
                 if previous.updates != snapshot.updates
@@ -1059,7 +1070,16 @@ impl Render for AppRoot {
             .on_action(cx.listener(Self::on_hide))
             .on_action(cx.listener(Self::on_hide_others));
         let connection_visible = self.connection.borrow().is_visible();
+        let dim_enabled = self
+            .latest_snapshot
+            .borrow()
+            .settings
+            .dim_window_when_unfocused;
+        let dimmed = dim_enabled && !window.is_window_active();
         root.on_key_down(cx.listener(Self::on_key_down))
+            .when(dim_enabled, |root| {
+                root.child(activation::capture_activation_press(dimmed))
+            })
             .child(self.shell.clone())
             .when(connection_visible, |root| {
                 root.child(render_connection_overlay(
@@ -1077,15 +1097,9 @@ impl Render for AppRoot {
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
-            .when(
-                !window.is_window_active()
-                    && self
-                        .latest_snapshot
-                        .borrow()
-                        .settings
-                        .dim_window_when_unfocused,
-                |root| root.child(super::shell::inactive_window_notice()),
-            )
+            .when(dimmed, |root| {
+                root.child(super::shell::inactive_window_notice())
+            })
     }
 }
 

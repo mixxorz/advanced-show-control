@@ -395,7 +395,7 @@ impl Render for AppShell {
     }
 }
 
-// Keep the full-window notice visual only. No focus handle, occlusion or input handlers.
+// AppRoot captures the activation press before the shell or its dialogs receive it.
 pub(super) fn inactive_window_notice() -> impl IntoElement {
     div()
         .id("inactive-window-overlay")
