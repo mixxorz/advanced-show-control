@@ -1,11 +1,19 @@
 import AppKit
 import CoreGraphics
 import Foundation
+setbuf(stdout,nil)
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let other = NSWindow(contentRect: NSRect(x: 40, y: 500, width: 200, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
 other.title = "Focus test"
-func wait(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+func wait(_ seconds: Double) {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        if let event = app.nextEvent(matching:.any, until:end, inMode:.default, dequeue:true) {
+            app.sendEvent(event)
+        }
+    }
+}
 let local = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 let log = local.appendingPathComponent("gallery.log")
 FileManager.default.createFile(atPath: log.path, contents: nil)
@@ -29,14 +37,17 @@ wait(1)
 let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as! [[String:Any]]
 let info = windows.first { ($0["kCGWindowOwnerPID"] as? Int32)==pid && ($0["kCGWindowLayer"] as? Int)==0 }!
 let rect = CGRect(dictionaryRepresentation: info["kCGWindowBounds"] as! CFDictionary)!
-print("Gallery bounds",rect)
+print("Gallery bounds",rect,"screen",NSScreen.main!.frame,"work area",NSScreen.main!.visibleFrame,"pid",pid)
 let point = CGPoint(x: rect.minX+64, y: rect.maxY-40)
 func click() {
     for kind in [CGEventType.mouseMoved,.leftMouseDown,.leftMouseUp] {
-        CGEvent(mouseEventSource: nil, mouseType: kind,mouseCursorPosition: point,mouseButton:.left)!.post(tap:.cghidEventTap)
+        let event = CGEvent(mouseEventSource: nil, mouseType: kind,mouseCursorPosition: point,mouseButton:.left)!
+        event.setIntegerValueField(.mouseEventClickState,value:1)
+        event.post(tap:.cghidEventTap)
         wait(0.1)
     }
     wait(1)
+    print("Click",point,"frontmost",NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0,trace().suffix(700))
     precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier==pid)
 }
 func space() {

@@ -31,6 +31,8 @@ jobs:
         shell: python
         run: |
           from pathlib import Path
+          p=Path('app/src/native_ui/visual.rs')
+          p.write_text(p.read_text().replace('size(px(1180.), px(780.))', 'size(px(960.), px(640.))'))
           p=Path('app/src/native_ui/shell.rs')
           s=p.read_text()
           location="let command_id = self.dispatcher.dispatch_cued_cue_recall();"
