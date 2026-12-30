@@ -1,5 +1,5 @@
 """Synthetic LV1 sender. Observe only ASC's UDP bind and local latency checks."""
-import socket, struct, time, ctypes, select, sys
+import os, socket, struct, time, ctypes, select, sys
 
 def field(s):
     raw = s.encode() + b'\0'
@@ -8,9 +8,10 @@ def field(s):
 def listening():
     size = ctypes.c_ulong(65536)
     table = ctypes.create_string_buffer(size.value)
-    assert ctypes.windll.iphlpapi.GetUdpTable(table, ctypes.byref(size), False) == 0
+    assert ctypes.windll.iphlpapi.GetExtendedUdpTable(table, ctypes.byref(size), False, 2, 1, 0) == 0
     count = struct.unpack_from('<I',table)[0]
-    return any(struct.unpack_from('>H',table,8+8*i)[0] == 13337 for i in range(count))
+    return any(struct.unpack_from('>H',table,8+12*i)[0] == 13337 and
+               struct.unpack_from('<I',table,12+12*i)[0] == int(os.environ['ASC_PID']) for i in range(count))
 
 tcp = socket.socket()
 tcp.bind(('127.0.0.1', 0))
