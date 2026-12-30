@@ -33,7 +33,13 @@ while (t:=time.monotonic()-start) < 21:
         for ip in sys.argv[1:]:
             udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
             for _ in range(2):
-                udp.sendto(packet, ('225.1.1.1', 13337))
+                try:
+                    udp.sendto(packet, ('225.1.1.1', 13337))
+                except OSError as error:
+                    if sys.platform != 'darwin' or error.errno != 65:
+                        raise
+                    print('Host Mac blocked multicast sender. Testing loopback UDP decoding only.')
+                    udp.sendto(packet, ('127.0.0.1', 13337))
             print(round(t,2), 'duplicate announcement', ip,flush=True)
     if select.select([tcp],[],[],.025)[0]:
         peer,_ = tcp.accept()

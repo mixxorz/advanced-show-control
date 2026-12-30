@@ -33,6 +33,7 @@ jobs:
           Get-NetAdapter | Format-Table ifIndex,Name,Status
           $ips = @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.InterfaceIndex -in @(Get-NetAdapter | Where-Object Status -eq Up | ForEach-Object ifIndex) } | Select-Object -ExpandProperty IPAddress)
           if (!$ips.Count) { throw 'No active IPv4 addresses' }
+          $shell = New-Object -ComObject WScript.Shell
           foreach ($trial in 1..2) {
             Write-Host "Starting ASC trial $trial"
             $p = Start-Process $app -PassThru
@@ -41,8 +42,15 @@ jobs:
             Write-Host "UI $($p.MainWindowTitle)"
             netsh interface ipv4 show joins | Select-String 'Interface|225\.1\.1\.1'
             if (!(Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $p.Id -ErrorAction SilentlyContinue)) {throw 'ASC socket not open'}
-            python scripts/discovery-replay.py @ips
+            $ip = $ips[($trial - 1) % $ips.Count]
+            python scripts/discovery-replay.py $ip
             if ($LASTEXITCODE) { throw 'discovery failed' }
+            $null = $shell.AppActivate($p.Id)
+            Start-Sleep -Milliseconds 400
+            $shell.SendKeys('{ESC}')
+            Start-Sleep -Seconds 2
+            if (Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $p.Id -ErrorAction SilentlyContinue) {throw 'Chooser still open'}
+            Write-Host 'Dismissed chooser and observed release of the socket'
             $null=$p.CloseMainWindow()
             if (!$p.WaitForExit(6000)) {throw 'ASC did not close normally'}
             Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery_join' | ForEach-Object { $_.Line }
