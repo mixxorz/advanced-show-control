@@ -1,4 +1,4 @@
-name: Windows discovery replay
+name: Native discovery replay
 on:
   push:
     branches: [codex/windows-discovery-replay]
@@ -47,3 +47,41 @@ jobs:
             if (!$p.WaitForExit(6000)) {throw 'ASC did not close normally'}
             Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery_join' | ForEach-Object { $_.Line }
           }
+  mac-replay:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Wait for macOS package from the same revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in {1..80}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52742110860/artifacts" --jq '.artifacts[].name' | grep -qx release-macos; then break; fi
+            sleep 15
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52742110860
+          name: release-macos
+          path: packages
+      - name: Test discovery on the packaged native Mac app
+        run: |
+          set -eu
+          ditto -x -k packages/*macOS_universal.zip "$RUNNER_TEMP/asc"
+          app=$(find "$RUNNER_TEMP/asc" -path "*/Contents/MacOS/advanced-show-control" | head -1)
+          shasum -a 256 "$app"
+          cfg="$HOME/Library/Application Support/com.advancedshowcontrol.app"
+          mkdir -p "$cfg"
+          echo '{"automaticallyCheckForUpdates":false,"enableExtensiveDiagnostics":true}' >"$cfg/settings.json"
+          "$app" >"$RUNNER_TEMP/output.log" 2>&1 &
+          pid=$!
+          sleep 5
+          trap 'tail -12 "$RUNNER_TEMP/output.log"; kill "$pid" || true' EXIT
+          lsof -nP -a -p "$pid" -iUDP:13337
+          netstat -gn -f inet | grep 225.1.1.1
+          python3 scripts/discovery-replay.py "$(ipconfig getifaddr "$(route -n get default | awk '/interface:/ { print $2 }')")"
+          grep lv1_discovery_join "$cfg"/logs/* || true
