@@ -129,7 +129,7 @@ const EXPIRY: Duration = Duration::from_secs(6);
 pub(crate) struct DiscoveryListener {
     socket: Option<UdpSocket>,
     joined: BTreeMap<u32, Ipv4Addr>,
-    seen: BTreeMap<String, (Instant, DiscoveryEntry)>,
+    seen: BTreeMap<CandidateKey, (Instant, DiscoveryEntry)>,
 }
 
 impl DiscoveryListener {
@@ -198,7 +198,7 @@ impl DiscoveryListener {
                             options.filter_host_ip.as_deref(),
                         )
                     {
-                        found.entry(dedupe_key(&entry)).or_insert(entry);
+                        found.entry(candidate_key(&entry)).or_insert(entry);
                     }
                 }
                 Err(error)
@@ -214,7 +214,7 @@ impl DiscoveryListener {
 
     fn update(
         &mut self,
-        found: BTreeMap<String, DiscoveryEntry>,
+        found: BTreeMap<CandidateKey, DiscoveryEntry>,
         now: Instant,
     ) -> Vec<DiscoveryEntry> {
         for (key, entry) in found {
@@ -222,12 +222,31 @@ impl DiscoveryListener {
         }
         self.seen
             .retain(|_, (last, _)| now.duration_since(*last) < EXPIRY);
-        self.seen.values().map(|(_, entry)| entry.clone()).collect()
+        // BTreeMap visits each console's candidates from lowest to highest rank.
+        // Keep their timestamps independent so a weaker duplicate can't prolong a stale route.
+        let mut preferred = BTreeMap::new();
+        for ((identity, _), (_, entry)) in &self.seen {
+            preferred.insert(identity, entry);
+        }
+        preferred.into_values().cloned().collect()
     }
 }
 
 pub fn discover(options: DiscoverOptions) -> io::Result<Vec<DiscoveryEntry>> {
     DiscoveryListener::default().collect(options)
+}
+
+// Apply the same address preference across announcements as within a single packet.
+// A packet without a full TCP endpoint ranks below every usable announcement.
+type CandidateKey = (String, Option<i32>);
+
+fn candidate_key(entry: &DiscoveryEntry) -> CandidateKey {
+    let rank = entry
+        .port
+        .and_then(|_| entry.addresses.first())
+        .and_then(|address| address.parse().ok())
+        .map(rank_ip);
+    (dedupe_key(entry), rank)
 }
 
 fn dedupe_key(entry: &DiscoveryEntry) -> String {
@@ -348,7 +367,7 @@ mod tests {
                 ipv6: vec![],
                 source: address.into(),
             };
-            (dedupe_key(&entry), entry)
+            (candidate_key(&entry), entry)
         };
         let first = announcement("a", "10.10.10.2");
         let other = announcement("b", "169.254.1.2");
@@ -373,6 +392,44 @@ mod tests {
                 .update(BTreeMap::new(), refresh + EXPIRY)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn duplicate_console_prefers_a_complete_lan_endpoint_until_it_expires() {
+        let entry = |address: &str, port| DiscoveryEntry {
+            service: "_waveslv113._tcp".into(),
+            uuid: Some("console".into()),
+            host: Some("FOH".into()),
+            port,
+            addresses: vec![address.into()],
+            ipv6: vec![],
+            source: address.into(),
+        };
+        let lan = entry("10.10.10.2", Some(50000));
+        let local = entry("127.0.0.1", Some(50001));
+        let incomplete = entry("192.168.1.1", None);
+        let now = Instant::now();
+        for entries in [
+            [&local, &lan, &incomplete],
+            [&incomplete, &lan, &local],
+            [&lan, &local, &incomplete],
+        ] {
+            let mut listener = DiscoveryListener::default();
+            let mut found = BTreeMap::new();
+            for item in entries {
+                found.entry(candidate_key(item)).or_insert(item.clone());
+            }
+            assert_eq!(listener.update(found, now), vec![lan.clone()]);
+            let refresh = BTreeMap::from([(candidate_key(&local), local.clone())]);
+            assert_eq!(
+                listener.update(refresh, now + Duration::from_secs(5)),
+                vec![lan.clone()]
+            );
+            assert_eq!(
+                listener.update(BTreeMap::new(), now + EXPIRY),
+                vec![local.clone()]
+            );
+        }
     }
 
     #[test]
