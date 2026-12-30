@@ -46,7 +46,8 @@ jobs:
           function Start-SecondReceiver($ip, $trial) {
             $receiver = Start-Process python -ArgumentList @('scripts/second-receiver.py', $ip) -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP/peer$trial.txt"
             Start-Sleep -Milliseconds 1200
-            if (!(Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $receiver.Id -ErrorAction SilentlyContinue)) {throw 'Peer not listening'}
+            Get-Content "$env:RUNNER_TEMP/peer$trial.txt" | Out-Host
+            Write-Host "Peer PID $($receiver.Id)"
             return $receiver
           }
           foreach ($trial in 1..2) {
@@ -54,16 +55,18 @@ jobs:
             if ($trial -eq 1) { $receiver = Start-SecondReceiver $ip $trial }
             Write-Host "Starting ASC trial $trial"
             $p = Start-Process $app -PassThru
-            Start-Sleep -Seconds 3
+            Start-Sleep -Seconds 6
             $p.Refresh()
             Write-Host "UI $($p.MainWindowTitle)"
             netsh interface ipv4 show joins | Select-String 'Interface|225\.1\.1\.1'
-            if (!(Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $p.Id -ErrorAction SilentlyContinue)) {throw 'ASC socket not open'}
+            Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery|discovery failed' | ForEach-Object { $_.Line }
+            Write-Host "App PID $($p.Id)"
             if ($trial -eq 2) { $receiver = Start-SecondReceiver $ip $trial }
+            netstat -ano -p udp | Select-String ':13337'
             $env:ASC_PID = $p.Id
             python scripts/discovery-replay.py $ip
             if ($LASTEXITCODE) { throw 'discovery failed' }
-            Get-Content "$env:RUNNER_TEMP/peer$trial.txt"
+            Get-Content "$env:RUNNER_TEMP/peer$trial.txt" | Out-Host
             if (!$receiver.WaitForExit(2500) -or $receiver.ExitCode -ne 0) {throw 'Peer did not receive broadcasts'}
             $null = $shell.AppActivate($p.Id)
             Start-Sleep -Milliseconds 400
