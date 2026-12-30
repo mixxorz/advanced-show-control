@@ -1,0 +1,72 @@
+name: Windows discovery replay
+on:
+  push:
+    branches: [codex/windows-discovery-replay]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compare installed Windows builds on one disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = 'https://github.com/mixxorz/advanced-show-control/releases/download'
+          $root = "$env:LOCALAPPDATA\com.advancedshowcontrol.app"
+          $app = "$root\current\advanced-show-control.exe"
+          $packages = "$root\packages"
+          $log = "$env:RUNNER_TEMP\probe.log"
+          $sender = Start-Process python -ArgumentList 'scripts/discovery-replay.py' -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          function Warmup-Release($tag, $name, $hash) {
+            $dest = "$env:RUNNER_TEMP\$name"
+            Invoke-WebRequest "$base/$tag/$name" -OutFile $dest
+            if ((Get-FileHash $dest).Hash -ne $hash) { throw "hash mismatch: $tag" }
+            return $dest
+          }
+          function Test-Discovery($tag, $path) {
+            Write-Host "$tag $(Get-Date -Format o) $path"
+            Get-FileHash $path | Format-List
+            $p = Get-Process advanced-show-control -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$p) { $p = Start-Process $path -PassThru }
+            $seen = 0
+            foreach ($i in 1..16) {
+              Start-Sleep -Seconds 1
+              $p.Refresh()
+              if ($p.HasExited) { Write-Host "ASC exited $($p.ExitCode)"; break }
+              if ($i % 4 -eq 0) { Write-Host "$($p.Id) $($p.Path) UI $($p.MainWindowTitle)" }
+              if (Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $p.Id -ErrorAction SilentlyContinue) { $seen++ }
+            }
+            Write-Host "Samples with discovery socket: $seen"
+            Get-Content $log -Tail 6
+            Get-Content "$log.err" -Tail 4
+            Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object Program -like '*advanced*show*control*' | Select-Object Program
+            if (!$p.HasExited) { $null=$p.CloseMainWindow(); if (!$p.WaitForExit(4000)) { $p.Kill() } }
+          }
+          $setup = Warmup-Release nightly-2026-12-25 Advanced-Show-Control_nightly-2026-12-25_Windows_x64_Setup.exe b88e78a9ef32dabf1bf705189c819cae2461c8e577fd897702f34a549dd69f75
+          $nightly = Warmup-Release nightly-2026-12-28 com.advancedshowcontrol.app-13.37.43799-win-x64-nightly-full.nupkg D3B76E1E3FB035926FB42552A5ADD6F3C8684273F558957F2C7C86798644162E
+          $stable = Warmup-Release v4 com.advancedshowcontrol.app-13.36.38078-win-x64-stable-full.nupkg BBAFDB06FCC075769B7E27797548EDCEFE13EDA8C3A1425DDA327198E9357255
+          Get-NetFirewallProfile | Format-Table Name,Enabled,DefaultInboundAction
+          $installer = Start-Process $setup -ArgumentList '--silent' -PassThru
+          if (!$installer.WaitForExit(40000)) { throw 'installer timeout' }
+          Write-Host "Setup exit code $($installer.ExitCode)"
+          Test-Discovery 'Dec25' $app
+          Copy-Item $nightly $packages
+          $pkg=Join-Path $packages (Split-Path $nightly -Leaf)
+          & "$root\Update.exe" apply --package "$pkg" --root "$root" --packageDir "$packages" --silent
+          Start-Sleep 3
+          Test-Discovery 'Dec28' $app
+          Expand-Archive -LiteralPath $stable -DestinationPath "$env:RUNNER_TEMP\stable"
+          Test-Discovery 'v4 extracted' "$env:RUNNER_TEMP\stable\lib\app\advanced-show-control.exe"
+          Get-Content $log
+      - name: Inspect test diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:APPDATA\com.advancedshowcontrol.app\logs" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 6 }
+          Get-ChildItem "$env:LOCALAPPDATA\com.advancedshowcontrol.app" -ErrorAction SilentlyContinue
+          Get-Content "$env:RUNNER_TEMP\probe.log.err" -ErrorAction SilentlyContinue
