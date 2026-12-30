@@ -106,6 +106,7 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "nucleo-matcher",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "socket2 0.5.10",

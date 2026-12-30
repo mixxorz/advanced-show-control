@@ -6,7 +6,7 @@ use crate::projector::{AppConnectionState, projection_channel};
 use crate::runtime::events::AppEventBus;
 use crate::updates::{UpdateState, UpdatesCommand};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{ScrollDelta, point, px, size};
+use gpui_kit::{InputEvent as _, ScrollDelta, point, px, size};
 
 struct TestApp {
     handle: gpui_kit::WindowHandle<Root>,
@@ -55,6 +55,10 @@ fn open_app(cx: &mut gpui_kit::TestAppContext, runtime: &tokio::runtime::Runtime
         });
         Root::new(app, window, cx)
     });
+    // Headless windows start inactive. Settle OS activation before exercising controls.
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
     TestApp {
         handle,
         events,
@@ -103,15 +107,41 @@ fn window_activation_tracks_the_os_not_in_app_focus(cx: &mut gpui_kit::TestAppCo
         let notice = w.find("window-not-focused").bounds();
         assert!((notice.center().x - overlay.center().x).abs() <= px(0.5));
         assert!((notice.center().y - overlay.center().y).abs() <= px(0.5));
-        // The decoration must not consume pointer input on re-entry.
+        // The first click must only activate the window.
         w.click("tab-Settings", cx);
     });
-    frame(cx, |w, _| {
+    frame(cx, |w, cx| {
+        assert!(w.is_window_active());
+        assert!(w.try_find("window-not-focused").is_none());
+        assert!(w.try_find("dim-window-when-unfocused").is_none());
+        // macOS can send the focusing press after activation and a redraw.
+        let position = w.find("tab-Settings").bounds().center();
+        w.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                position,
+                button: gpui_kit::MouseButton::Left,
+                first_mouse: true,
+                click_count: 1,
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                position,
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("dim-window-when-unfocused").is_none());
+        w.click("tab-Settings", cx);
+        w.render_frame(cx);
         w.find("dim-window-when-unfocused");
-    });
-    frame(cx, activate);
-    frame(cx, |w, _| {
-        assert!(w.try_find("window-not-focused").is_none())
     });
     window_cx.deactivate_window();
     for (version, enabled) in [(1, false), (2, true)] {
@@ -125,6 +155,11 @@ fn window_activation_tracks_the_os_not_in_app_focus(cx: &mut gpui_kit::TestAppCo
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.try_find("window-not-focused").is_some(), enabled);
+            if !enabled {
+                window.click("tab-Scenes", cx);
+                window.render_frame(cx);
+                assert!(window.try_find("dim-window-when-unfocused").is_none());
+            }
         })
         .unwrap();
     }
