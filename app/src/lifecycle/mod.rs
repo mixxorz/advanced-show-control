@@ -833,6 +833,33 @@ impl AppLifecycle {
         self.connect_to_identity(generation, identity).await
     }
 
+    /// The open chooser owns this subscription. Each bounded read runs off the async
+    /// executor, retaining the same socket (including queued packets) between reads.
+    pub(crate) async fn watch_lv1_discovery(&self, mut closed: oneshot::Receiver<()>) {
+        let listener = Arc::new(std::sync::Mutex::new(
+            crate::lv1::DiscoveryListener::default(),
+        ));
+        loop {
+            let listener = listener.clone();
+            let refresh = self.refresh_lv1_discovery_with(None, move |options| {
+                listener
+                    .lock()
+                    .expect("LV1 listener poisoned")
+                    .collect(options)
+            });
+            tokio::select! {
+                biased;
+                _ = &mut closed => return,
+                result = refresh => {
+                    if let Err(error) = result {
+                        tracing::debug!(event = "lv1_discovery_retry", %error, "Will retry LV1 discovery.");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn refresh_lv1_discovery(
         &self,
         timeout_ms: Option<u64>,

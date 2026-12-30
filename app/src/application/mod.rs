@@ -128,6 +128,10 @@ impl ApplicationCommandContext {
         self.lifecycle.startup_auto_connect_lv1().await
     }
 
+    pub(crate) async fn watch_lv1_discovery(&self, closed: oneshot::Receiver<()>) {
+        self.lifecycle.watch_lv1_discovery(closed).await;
+    }
+
     pub async fn refresh_lv1_discovery(
         &self,
         timeout_ms: Option<u64>,

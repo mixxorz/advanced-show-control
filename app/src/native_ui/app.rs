@@ -3,7 +3,6 @@ use software_updates::UpdateRequest;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Root, WindowExt as _};
@@ -161,6 +160,9 @@ impl AppRoot {
                         );
                     }
                     open_connection_state.borrow_mut().open_manual();
+                    open_connection_state
+                        .borrow_mut()
+                        .ensure_discovery(&open_dispatcher);
                     open_connection_focus.focus(window, cx);
                     begin_automatic_latency_probes(
                         &open_connection_state,
@@ -178,7 +180,7 @@ impl AppRoot {
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
         Self::spawn_event_pump(ui_events, cx);
-        Self::spawn_discovery_refresh(dispatcher.clone(), connection.clone(), cx);
+        connection.borrow_mut().ensure_discovery(&dispatcher);
 
         dispatcher.dispatch(|commands| async move {
             commands.startup_auto_connect_lv1().await.map(|_| ())
@@ -217,25 +219,6 @@ impl AppRoot {
                 {
                     break;
                 }
-            }
-        })
-        .detach();
-    }
-
-    fn spawn_discovery_refresh(
-        dispatcher: CommandDispatcher,
-        connection: Rc<RefCell<ConnectionState>>,
-        cx: &mut Context<Self>,
-    ) {
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |_, _| {
-            loop {
-                if connection.borrow().is_visible() {
-                    dispatcher.dispatch(|commands| async move {
-                        commands.refresh_lv1_discovery(None).await.map(|_| ())
-                    });
-                }
-                executor.timer(Duration::from_secs(5)).await;
             }
         })
         .detach();
@@ -496,6 +479,9 @@ impl AppRoot {
                 Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
         }
         self.connection.borrow_mut().open_manual();
+        self.connection
+            .borrow_mut()
+            .ensure_discovery(&self.dispatcher);
         self.connection_focus.focus(window, cx);
         self.sync_connection_dialog(window, cx);
     }

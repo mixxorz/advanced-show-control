@@ -1,9 +1,12 @@
 //! Waves LV1 custom /zDNS discovery.
 
 use crate::lv1::osc::{OscArg, OscError, decode_packet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::time::{Duration, Instant};
 
-pub const MCAST_ADDR: &str = "225.1.1.1";
+const MCAST_ADDR: Ipv4Addr = Ipv4Addr::new(225, 1, 1, 1);
 pub const MCAST_PORT: u16 = 13337;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -81,19 +84,31 @@ pub fn entry_matches(entry: &DiscoveryEntry, service: &str, host_ip: Option<&str
     }
 }
 
-enum DiscoveryWindow {
-    Listening {
-        deadline: std::time::Instant,
-        found: std::collections::BTreeMap<String, DiscoveryEntry>,
-    },
-    Complete(Vec<DiscoveryEntry>),
+// One membership per interface, even when an adapter has several IPv4 addresses.
+// Link-local addresses are valid on dedicated console networks.
+fn interfaces() -> io::Result<BTreeMap<u32, Ipv4Addr>> {
+    use getifs::Flags;
+    let adapters = getifs::interfaces()?;
+    let mut selected = BTreeMap::new();
+    for address in getifs::interface_ipv4_addrs()? {
+        let ip = address.addr();
+        if !ip.is_unspecified()
+            && !ip.is_loopback()
+            && adapters.iter().any(|adapter| {
+                adapter.index() == address.index()
+                    && adapter
+                        .flags()
+                        .contains(Flags::UP | Flags::RUNNING | Flags::MULTICAST)
+                    && !adapter.flags().contains(Flags::LOOPBACK)
+            })
+        {
+            selected.entry(address.index()).or_insert(ip);
+        }
+    }
+    Ok(selected)
 }
 
-pub fn discover(options: DiscoverOptions) -> std::io::Result<Vec<DiscoveryEntry>> {
-    use std::collections::BTreeMap;
-    use std::net::{SocketAddrV4, UdpSocket};
-    use std::time::Instant;
-
+fn bind_socket() -> io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -103,53 +118,116 @@ pub fn discover(options: DiscoverOptions) -> std::io::Result<Vec<DiscoveryEntry>
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MCAST_PORT).into())?;
-    let socket: UdpSocket = socket.into();
     socket.set_multicast_loop_v4(true)?;
-    socket.join_multicast_v4(
-        &MCAST_ADDR.parse::<Ipv4Addr>().unwrap(),
-        &Ipv4Addr::UNSPECIFIED,
-    )?;
+    Ok(socket.into())
+}
 
-    let mut window = DiscoveryWindow::Listening {
-        deadline: Instant::now() + options.timeout,
-        found: BTreeMap::new(),
-    };
-    let mut buf = [0_u8; 65_536];
-    loop {
-        window = match window {
-            DiscoveryWindow::Listening {
-                deadline,
-                mut found,
-            } => {
-                let Some(read_timeout) =
-                    read_timeout_for(deadline.saturating_duration_since(Instant::now()))
-                else {
-                    window = DiscoveryWindow::Complete(found.into_values().collect());
-                    continue;
-                };
-                socket.set_read_timeout(Some(read_timeout))?;
-                match socket.recv_from(&mut buf) {
-                    Ok((size, source)) => {
-                        if let Ok(entry) = parse_zdns_packet(&buf[..size], &source.ip().to_string())
-                            && entry_matches(
-                                &entry,
-                                &options.filter_service,
-                                options.filter_host_ip.as_deref(),
-                            )
-                        {
-                            found.entry(dedupe_key(&entry)).or_insert(entry);
-                        }
-                    }
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::WouldBlock
-                            || err.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(err) => return Err(err),
-                }
-                DiscoveryWindow::Listening { deadline, found }
+// Keep a console through the previous five-second refresh interval plus one collection window.
+const EXPIRY: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+pub(crate) struct DiscoveryListener {
+    socket: Option<UdpSocket>,
+    joined: BTreeMap<u32, Ipv4Addr>,
+    seen: BTreeMap<String, (Instant, DiscoveryEntry)>,
+}
+
+impl DiscoveryListener {
+    fn refresh_memberships(&mut self, active: BTreeMap<u32, Ipv4Addr>) -> io::Result<()> {
+        if self.socket.is_none() {
+            self.socket = Some(bind_socket()?);
+        }
+        let socket = self.socket.as_ref().unwrap();
+        self.joined.retain(|index, address| {
+            if active.get(index) == Some(address) {
+                return true;
             }
-            DiscoveryWindow::Complete(entries) => return Ok(entries),
-        };
+            // An unplugged interface may already have lost its membership.
+            let _ = socket.leave_multicast_v4(&MCAST_ADDR, address);
+            false
+        });
+        let mut failure = None;
+        for (index, ip) in active {
+            if self.joined.contains_key(&index) {
+                continue;
+            }
+            match socket.join_multicast_v4(&MCAST_ADDR, &ip) {
+                Ok(()) => {
+                    tracing::debug!(event = "lv1_discovery_join", index, %ip, "Listening for LV1 announcements on this interface.");
+                    self.joined.insert(index, ip);
+                }
+                Err(error) => {
+                    tracing::debug!(event = "lv1_discovery_join_failed", index, %ip, %error, "Could not join LV1 multicast on this interface.");
+                    failure = Some(error);
+                }
+            }
+        }
+        if self.joined.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error);
+        }
+        Ok(())
     }
+
+    pub(crate) fn collect(&mut self, options: DiscoverOptions) -> io::Result<Vec<DiscoveryEntry>> {
+        self.refresh_memberships(interfaces()?)?;
+        let result = self.receive(options);
+        if result.is_err() {
+            self.socket = None;
+            self.joined.clear();
+        }
+        result
+    }
+
+    fn receive(&mut self, options: DiscoverOptions) -> io::Result<Vec<DiscoveryEntry>> {
+        let socket = self.socket.as_ref().unwrap();
+        let deadline = Instant::now() + options.timeout;
+        let mut buf = [0_u8; 65_536];
+        let mut found = BTreeMap::new();
+        while let Some(timeout) =
+            read_timeout_for(deadline.saturating_duration_since(Instant::now()))
+        {
+            socket.set_read_timeout(Some(timeout))?;
+            match socket.recv_from(&mut buf) {
+                Ok((size, source)) => {
+                    if let Ok(entry) = parse_zdns_packet(&buf[..size], &source.ip().to_string())
+                        && entry_matches(
+                            &entry,
+                            &options.filter_service,
+                            options.filter_host_ip.as_deref(),
+                        )
+                    {
+                        found.entry(dedupe_key(&entry)).or_insert(entry);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.update(found, Instant::now()))
+    }
+
+    fn update(
+        &mut self,
+        found: BTreeMap<String, DiscoveryEntry>,
+        now: Instant,
+    ) -> Vec<DiscoveryEntry> {
+        for (key, entry) in found {
+            self.seen.insert(key, (now, entry));
+        }
+        self.seen
+            .retain(|_, (last, _)| now.duration_since(*last) < EXPIRY);
+        self.seen.values().map(|(_, entry)| entry.clone()).collect()
+    }
+}
+
+pub fn discover(options: DiscoverOptions) -> io::Result<Vec<DiscoveryEntry>> {
+    DiscoveryListener::default().collect(options)
 }
 
 fn dedupe_key(entry: &DiscoveryEntry) -> String {
@@ -255,6 +333,47 @@ pub fn parse_zdns_packet(bytes: &[u8], source: &str) -> Result<DiscoveryEntry, D
 mod tests {
     use super::*;
     use crate::lv1::osc::encode_message;
+
+    #[test]
+    fn repeated_announcements_refresh_only_the_matching_console_until_expiry() {
+        let mut listener = DiscoveryListener::default();
+        let start = Instant::now();
+        let announcement = |uuid: &str, address: &str| {
+            let entry = DiscoveryEntry {
+                service: "_waveslv113._tcp".into(),
+                uuid: Some(uuid.into()),
+                host: Some("FOH".into()),
+                port: Some(50000),
+                addresses: vec![address.into()],
+                ipv6: vec![],
+                source: address.into(),
+            };
+            (dedupe_key(&entry), entry)
+        };
+        let first = announcement("a", "10.10.10.2");
+        let other = announcement("b", "169.254.1.2");
+        let moved = announcement("a", "10.10.10.3");
+        assert_eq!(
+            listener.update(BTreeMap::from([first, other]), start).len(),
+            2
+        );
+        let refresh = start + Duration::from_secs(5);
+        assert_eq!(
+            listener
+                .update(BTreeMap::from([moved.clone()]), refresh)
+                .len(),
+            2
+        );
+        assert_eq!(
+            listener.update(BTreeMap::new(), start + EXPIRY),
+            vec![moved.1]
+        );
+        assert!(
+            listener
+                .update(BTreeMap::new(), refresh + EXPIRY)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn parses_zdns_packet_and_ranks_ipv4_addresses() {

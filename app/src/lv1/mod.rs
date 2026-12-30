@@ -14,6 +14,7 @@ mod types;
 pub use actor::{Lv1ActorTask, build_actor};
 pub use commands::{Lv1Command, Lv1ParameterWrite, Lv1WriteParameter};
 pub(crate) use connection::Lv1Connection;
+pub(crate) use discovery::DiscoveryListener;
 pub use discovery::{DiscoverOptions, DiscoveryEntry, discover, resolve_target};
 pub use events::{Lv1ActorError, Lv1Event};
 pub use handle::Lv1ActorHandle;

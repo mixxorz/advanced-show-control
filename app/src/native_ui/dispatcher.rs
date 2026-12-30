@@ -140,6 +140,15 @@ impl CommandDispatcher {
         self.next_command_id.load(Ordering::Relaxed)
     }
 
+    pub(super) fn subscribe_discovery(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (subscription, closed) = tokio::sync::oneshot::channel();
+        let commands = self.commands.clone();
+        self.runtime.spawn(async move {
+            commands.watch_lv1_discovery(closed).await;
+        });
+        subscription
+    }
+
     pub fn dispatch<F, Fut>(&self, command: F) -> u64
     where
         F: FnOnce(ApplicationCommandContext) -> Fut + Send + 'static,
