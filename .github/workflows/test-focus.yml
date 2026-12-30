@@ -2,6 +2,8 @@ name: Verify foreground clicks on the native ASC gallery
 on:
   push:
     branches: [codex/activation-replay]
+env:
+  PYTHONUTF8: "1"
 permissions:
   contents: read
 jobs:
