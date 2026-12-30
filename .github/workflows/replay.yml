@@ -8,7 +8,7 @@ permissions:
 jobs:
   replay:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v6
         with:
@@ -19,13 +19,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for n in {1..50}; do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52742110860/artifacts" --jq '.artifacts[].name' | grep -qx release-windows; then break; fi
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52745335645/artifacts" --jq '.artifacts[].name' | grep -qx release-windows; then break; fi
             sleep 15
           done
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52742110860
+          run-id: 52745335645
           name: release-windows
           path: packages
       - name: Run the packaged ASC against a separate multicast sender
@@ -78,6 +78,18 @@ jobs:
             if (!$p.WaitForExit(6000)) {throw 'ASC did not close normally'}
             Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery_join' | ForEach-Object { $_.Line }
           }
+          if ($ips.Count -lt 2) {throw 'Need two addresses to replay split announcements'}
+          $p = Start-Process $app -PassThru
+          Start-Sleep -Seconds 7
+          $env:ASC_PID = $p.Id
+          $null = $shell.AppActivate($p.Id)
+          try {
+            python scripts/choose-console.py $ips[1] $ips[0]
+            if ($LASTEXITCODE) {throw 'Chooser did not connect to the advertised LAN server'}
+          } finally {
+            Get-ChildItem "$cfg\logs" | Select-String 'lv1_connect|scene_list|SceneList' | ForEach-Object { $_.Line } | Select-Object -Last 10
+            $null = $p.CloseMainWindow()
+          }
   mac-replay:
     runs-on: macos-15
     timeout-minutes: 25
@@ -90,13 +102,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for n in {1..80}; do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52742110860/artifacts" --jq '.artifacts[].name' | grep -qx release-macos; then break; fi
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52745335645/artifacts" --jq '.artifacts[].name' | grep -qx release-macos; then break; fi
             sleep 15
           done
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52742110860
+          run-id: 52745335645
           name: release-macos
           path: packages
       - name: Test discovery on the packaged native Mac app
