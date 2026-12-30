@@ -1,0 +1,133 @@
+name: Native discovery replay
+on:
+  push:
+    branches: [codex/combined-native-replay]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Wait for Windows package from the same revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in {1..50}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52752978852/artifacts" --jq '.artifacts[].name' | grep -qx release-windows; then break; fi
+            sleep 15
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52752978852
+          name: release-windows
+          path: packages
+      - name: Run the packaged ASC against a separate multicast sender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $portable = Get-ChildItem packages -Filter '*Windows_x64.zip'
+          Expand-Archive -LiteralPath $portable.FullName -DestinationPath "$env:RUNNER_TEMP\ASC"
+          $app = "$env:RUNNER_TEMP\ASC\current\advanced-show-control.exe"
+          Get-FileHash $app | Format-List
+          $cfg = "$env:APPDATA\com.advancedshowcontrol.app"
+          New-Item -ItemType Directory -Force -Path $cfg | Out-Null
+          '{"enableExtensiveDiagnostics":true,"includeNightlyUpdates":true,"automaticallyCheckForUpdates":false,"lastConnectedLv1":{"uuid":"other","host":"Other","address":"127.0.0.1","port":50492}}' | Set-Content "$cfg\settings.json"
+          Get-NetAdapter | Format-Table ifIndex,Name,Status
+          $ips = @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.InterfaceIndex -in @(Get-NetAdapter | Where-Object Status -eq Up | ForEach-Object ifIndex) } | Select-Object -ExpandProperty IPAddress)
+          if (!$ips.Count) { throw 'No active IPv4 addresses' }
+          $shell = New-Object -ComObject WScript.Shell
+          function Start-SecondReceiver($ip, $trial) {
+            $receiver = Start-Process python -ArgumentList @('scripts/second-receiver.py', $ip) -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP/peer$trial.txt"
+            Start-Sleep -Milliseconds 1200
+            Get-Content "$env:RUNNER_TEMP/peer$trial.txt" | Out-Host
+            Write-Host "Peer PID $($receiver.Id)"
+            return $receiver
+          }
+          foreach ($trial in 1..2) {
+            $ip = $ips[($trial - 1) % $ips.Count]
+            if ($trial -eq 1) { $receiver = Start-SecondReceiver $ip $trial }
+            Write-Host "Starting ASC trial $trial"
+            $p = Start-Process $app -PassThru
+            Start-Sleep -Seconds 6
+            $p.Refresh()
+            Write-Host "UI $($p.MainWindowTitle)"
+            netsh interface ipv4 show joins | Select-String 'Interface|225\.1\.1\.1'
+            Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery|discovery failed' | ForEach-Object { $_.Line }
+            Write-Host "App PID $($p.Id)"
+            if ($trial -eq 2) { $receiver = Start-SecondReceiver $ip $trial }
+            netstat -ano -p udp | Select-String ':13337'
+            $env:ASC_PID = $p.Id
+            python scripts/discovery-replay.py $ip
+            if ($LASTEXITCODE) { throw 'discovery failed' }
+            Get-Content "$env:RUNNER_TEMP/peer$trial.txt" | Out-Host
+            if (!$receiver.WaitForExit(2500) -or $receiver.ExitCode -ne 0) {throw 'Peer did not receive broadcasts'}
+            $null = $shell.AppActivate($p.Id)
+            Start-Sleep -Milliseconds 400
+            $shell.SendKeys('{ESC}')
+            Start-Sleep -Seconds 2
+            if (Get-NetUDPEndpoint -LocalPort 13337 -OwningProcess $p.Id -ErrorAction SilentlyContinue) {throw 'Chooser still open'}
+            Write-Host 'Dismissed chooser and observed release of the socket'
+            $null=$p.CloseMainWindow()
+            if (!$p.WaitForExit(6000)) {throw 'ASC did not close normally'}
+            Get-ChildItem "$cfg\logs" | Select-String 'lv1_discovery_join' | ForEach-Object { $_.Line }
+          }
+          if ($ips.Count -lt 2) {throw 'Need two addresses to replay split announcements'}
+          $p = Start-Process $app -PassThru
+          Start-Sleep -Seconds 7
+          $env:ASC_PID = $p.Id
+          $null = $shell.AppActivate($p.Id)
+          try {
+            python scripts/choose-console.py $ips[1] $ips[0]
+            if ($LASTEXITCODE) {throw 'Chooser did not connect to the advertised LAN server'}
+          } finally {
+            Get-ChildItem "$cfg\logs" | Select-String 'lv1_connect|scene_list|SceneList' | ForEach-Object { $_.Line } | Select-Object -Last 10
+            $null = $p.CloseMainWindow()
+          }
+  mac-replay:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Wait for macOS package from the same revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in {1..80}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/52752978852/artifacts" --jq '.artifacts[].name' | grep -qx release-macos; then break; fi
+            sleep 15
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52752978852
+          name: release-macos
+          path: packages
+      - name: Test discovery on the packaged native Mac app
+        run: |
+          set -eu
+          ditto -x -k packages/*macOS_universal.zip "$RUNNER_TEMP/asc"
+          app=$(find "$RUNNER_TEMP/asc" -path "*/Contents/MacOS/advanced-show-control" | head -1)
+          shasum -a 256 "$app"
+          cfg="$HOME/Library/Application Support/com.advancedshowcontrol.app"
+          mkdir -p "$cfg"
+          echo '{"automaticallyCheckForUpdates":false,"enableExtensiveDiagnostics":true}' >"$cfg/settings.json"
+          open -n "${app%/Contents/MacOS/*}"
+          sleep 6
+          pid=$(pgrep -f 'Contents/MacOS/advanced-show-control' | head -1)
+          echo "LaunchServices GUI PID: $pid"
+          trap 'kill "$pid" || true' EXIT
+          /usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "${app%/MacOS/*}/Info.plist"
+          grep lv1_discovery_join "$cfg"/logs/* || true
+          lsof -nP -a -p "$pid" -iUDP:13337
+          netstat -gn -f inet | grep 225.1.1.1
+          python3 scripts/discovery-replay.py "$(ipconfig getifaddr "$(route -n get default | awk '/interface:/ { print $2 }')")"
+          grep lv1_discovery_join "$cfg"/logs/* || true

@@ -1,0 +1,50 @@
+name: Verify foreground clicks on the native ASC gallery
+on:
+  push:
+    branches: [codex/combined-native-replay]
+env:
+  PYTHONUTF8: "1"
+permissions:
+  contents: read
+jobs:
+  activation:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            dev-tools -> target
+      - name: Add a trace at GO dispatch in the runner's gallery only
+        shell: python
+        run: |
+          from pathlib import Path
+          p=Path('app/src/native_ui/visual.rs')
+          p.write_text(p.read_text().replace('size(px(1180.), px(780.))', 'size(px(960.), px(640.))'))
+          p=Path('app/src/native_ui/shell.rs')
+          s=p.read_text()
+          location="let command_id = self.dispatcher.dispatch_cued_cue_recall();"
+          assert s.count(location)==1
+          p.write_text(s.replace(location,location+' eprintln!("GO_DISPATCH {next_entry_id}");'))
+          p=Path('app/src/native_ui/app.rs')
+          s=p.read_text()
+          location='cx.observe_window_activation(window, |_, _, cx| cx.notify())'
+          assert s.count(location)==1
+          p.write_text(s.replace(location,'cx.observe_window_activation(window, |_, w, cx| { eprintln!("ACTIVE {}", w.is_window_active()); cx.notify() })'))
+      - run: cargo build --locked -p advanced-show-control --bin native-gallery --features debug-tools
+      - if: runner.os == 'Windows'
+        run: python scripts/test-focus.py
+      - if: runner.os == 'macOS'
+        run: swift scripts/test-focus.swift
