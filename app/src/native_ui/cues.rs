@@ -567,6 +567,11 @@ impl CueListsView {
                 index,
             )),
         };
+        if let Some(marker) = target.marker() {
+            // The insertion editor replaces a gap in the alternating gap/row layout.
+            // GPUI measures the expanded editor during prepaint and reveals it once.
+            self.entries_scroll.scroll_to_item(marker.index() * 2);
+        }
         self.hovered_gap = None;
         self.cue_editor = Some(CueEditor {
             list_id,

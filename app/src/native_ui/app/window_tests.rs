@@ -13,6 +13,7 @@ struct TestApp {
     events: mpsc::UnboundedSender<UiEvent>,
     requests: mpsc::Receiver<UpdatesCommand>,
     _show: crate::show::ShowActorTask,
+    cues: Entity<CueListsView>,
     _settings: mpsc::Receiver<crate::settings::SettingsCommand>,
 }
 
@@ -32,6 +33,7 @@ fn open_app(cx: &mut gpui_kit::TestAppContext, runtime: &tokio::runtime::Runtime
         menu::install(cx);
         cx.set_reduce_motion(true);
     });
+    let mut cue_view = None;
     let handle = cx.open_window(size(px(1180.), px(900.)), |window, cx| {
         let initial = AppViewState::default();
         let go = Rc::new(RefCell::new(GoSubmissionGuard::default()));
@@ -39,6 +41,7 @@ fn open_app(cx: &mut gpui_kit::TestAppContext, runtime: &tokio::runtime::Runtime
         let cues = cx.new(|cx| {
             CueListsView::new(initial.clone(), dispatcher.clone(), go.clone(), window, cx)
         });
+        cue_view = Some(cues.clone());
         let settings = cx.new(|cx| SettingsView::new(initial, dispatcher.clone(), window, cx));
         let app = cx.new(|cx| {
             AppRoot::new(
@@ -64,6 +67,7 @@ fn open_app(cx: &mut gpui_kit::TestAppContext, runtime: &tokio::runtime::Runtime
         events,
         requests,
         _show: show_task,
+        cues: cue_view.unwrap(),
         _settings: settings_rx,
     }
 }
@@ -377,4 +381,91 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
         });
     }
     assert!(requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn insertion_at_bottom_reveals_the_focused_editor_once(cx: &mut gpui_kit::TestAppContext) {
+    use crate::cue_lists::{CueEntry, CueList};
+    use uuid::Uuid;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let app = open_app(cx, &runtime);
+    let list = CueList {
+        id: Uuid::new_v4(),
+        name: "Long list".into(),
+        entries: (0..40)
+            .map(|_| CueEntry {
+                id: Uuid::new_v4(),
+                scene_internal_id: Uuid::new_v4(),
+            })
+            .collect(),
+    };
+    let mut snapshot = AppViewState {
+        state_version: 1,
+        active_cue_list_id: Some(list.id),
+        cue_lists: vec![list],
+        ..Default::default()
+    };
+    app.events
+        .send(UiEvent::Snapshot(Box::new(snapshot.clone())))
+        .unwrap();
+    cx.run_until_parked();
+    let handle = app.handle;
+    cx.simulate_window_resize(handle.into(), size(px(990.), px(650.)));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.click("tab-Cue Lists", cx);
+        w.render_frame(cx);
+        w.scroll(
+            "active-cue-entries",
+            ScrollDelta::Pixels(point(px(0.), px(-20000.))),
+            cx,
+        );
+        w.render_frame(cx);
+        let viewport = w.find("active-cue-entries").bounds();
+        let position = point(viewport.center().x, viewport.bottom() - px(2.));
+        w.dispatch_event(
+            gpui_kit::MouseMoveEvent {
+                position,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        let insert = w.find("insert-cue-40").bounds();
+        w.click_at("insert-cue-40", position - insert.origin, cx);
+        w.render_frame(cx);
+        let input = w.find("cue-inline-search").bounds();
+        assert!(
+            input.top() >= viewport.top() && input.bottom() <= viewport.bottom(),
+            "{input:?} outside {viewport:?}"
+        );
+        assert!(app.cues.read(cx).editor_focused(w, cx));
+        w.scroll(
+            "active-cue-entries",
+            ScrollDelta::Pixels(point(px(0.), px(300.))),
+            cx,
+        );
+        w.render_frame(cx);
+    })
+    .unwrap();
+    snapshot.state_version += 1;
+    snapshot.current_cue_entry_id = Some(snapshot.cue_lists[0].entries[1].id);
+    app.events
+        .send(UiEvent::Snapshot(Box::new(snapshot)))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let viewport = w.find("active-cue-entries").bounds();
+        assert!(w.find("cue-inline-search").bounds().top() > viewport.bottom());
+        assert!(app.cues.read(cx).editor_focused(w, cx));
+    })
+    .unwrap();
 }
