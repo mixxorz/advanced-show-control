@@ -17,6 +17,7 @@ pub const CONSOLE_PRIMARY: u32 = 0xdedbd6;
 pub const CONSOLE_SECONDARY: u32 = 0xb8b3ab;
 pub const CONSOLE_MUTED: u32 = 0x8f8981;
 
+pub const NARROW_WINDOW_BREAKPOINT: f32 = 960.;
 pub const SCROLLBAR_WIDTH: f32 = 16.;
 pub const SCROLLBAR_CONTENT_INSET: f32 = SCROLLBAR_WIDTH + 12.;
 pub const CUE_ARROW_WIDTH: f32 = 22.;

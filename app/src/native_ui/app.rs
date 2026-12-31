@@ -1082,7 +1082,7 @@ impl Render for AppRoot {
             })
             .child(self.shell.clone())
             .when(connection_visible, |root| {
-                root.child(render_connection_overlay(
+                root.child(deferred(render_connection_overlay(
                     self.latest_snapshot.borrow().clone(),
                     self.connection.clone(),
                     self.dispatcher.clone(),
@@ -1092,7 +1092,7 @@ impl Render for AppRoot {
                         self.focus.clone(),
                     ),
                     cx,
-                ))
+                )))
             })
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))

@@ -22,7 +22,8 @@ use super::settings_view::SettingsView;
 use super::state::GoSubmissionGuard;
 use super::theme::{
     ACCENT_ORANGE, CONSOLE_BG, CONSOLE_CHROME, CONSOLE_LINE, CONSOLE_MUTED, CONSOLE_PRIMARY,
-    CONSOLE_SECONDARY, STATUS_CUED, STATUS_CURRENT, STATUS_DANGER, STATUS_WARNING,
+    CONSOLE_SECONDARY, NARROW_WINDOW_BREAKPOINT, STATUS_CUED, STATUS_CURRENT, STATUS_DANGER,
+    STATUS_WARNING,
 };
 use super::vocals::VocalsView;
 use super::{CommandDispatcher, MainTab};
@@ -195,7 +196,7 @@ impl AppShell {
         &self,
         tab: MainTab,
         label: &'static str,
-        compact: bool,
+        width: gpui_kit::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.active_tab == tab;
@@ -204,7 +205,10 @@ impl AppShell {
             .selected(active)
             .disabled(self.modal_open(cx) || self.session_menu == SessionMenuVisibility::Open)
             .px_5()
-            .when(compact, |tab| tab.px_3())
+            .when(width < px(1024.), |tab| tab.px_3())
+            .when(width < px(NARROW_WINDOW_BREAKPOINT), |tab| {
+                tab.px_2().text_sm()
+            })
             .py_4()
             .border_b_2()
             .border_color(rgb(if active {
@@ -262,7 +266,8 @@ impl Render for AppShell {
             actions_blocked,
             cx,
         );
-        let compact_tabs = window.viewport_size().width < px(1024.);
+        let width = window.viewport_size().width;
+        let narrow = width < px(NARROW_WINDOW_BREAKPOINT);
 
         div()
             .size_full()
@@ -284,7 +289,8 @@ impl Render for AppShell {
                     .child(
                         div()
                             .flex()
-                            .flex_1()
+                            .flex_grow_1()
+                            .flex_shrink_0()
                             .items_stretch()
                             .child(
                                 div()
@@ -320,7 +326,7 @@ impl Render for AppShell {
                                     (MainTab::Settings, "Settings"),
                                 ]
                                 .map(|(tab, label)| {
-                                    self.tab(tab, label, compact_tabs, cx).into_any_element()
+                                    self.tab(tab, label, width, cx).into_any_element()
                                 }),
                             ),
                     )
@@ -330,11 +336,15 @@ impl Render for AppShell {
                             .items_center()
                             .gap_3()
                             .px_4()
+                            .min_w_0()
+                            .when(narrow, |bar| bar.gap_2().px_2())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .flex_shrink_0()
+                                    .when(narrow, |status| status.text_sm())
                                     .text_color(rgb(connection_label_color))
                                     .child(
                                         div()
@@ -353,6 +363,7 @@ impl Render for AppShell {
                             )
                             .child(
                                 bordered_button("open-connection")
+                                    .flex_shrink_1()
                                     .accessibility_label("Open LV1 connection")
                                     .label(console_name.to_uppercase())
                                     .dropdown_caret(true)
@@ -360,6 +371,7 @@ impl Render for AppShell {
                                     .min_w(px(144.))
                                     .px_3()
                                     .py_2()
+                                    .when(narrow, |button| button.min_w(px(104.)).px_2())
                                     .border_color(rgb(CONSOLE_LINE))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -368,6 +380,7 @@ impl Render for AppShell {
                             )
                             .child(
                                 bordered_button("toggle-lockout")
+                                    .flex_shrink_0()
                                     .accessibility_label("Toggle safe mode")
                                     .label("SAFE")
                                     .toggled(lockout)
@@ -600,13 +613,19 @@ fn status_cell(label: &'static str, value: &str, color: u32) -> impl IntoElement
         .id(format!("status-{}", label.to_ascii_lowercase()))
         .test_support()
         .flex_basis(px(0.))
+        .min_w_0()
         .flex_grow_1()
         .p_3()
         .when(label != "TIME", |cell| {
             cell.border_r_1().border_color(rgb(CONSOLE_LINE))
         })
         .child(div().text_xs().text_color(rgb(CONSOLE_MUTED)).child(label))
-        .child(div().text_color(rgb(color)).child(value.to_string()))
+        .child(
+            div()
+                .truncate()
+                .text_color(rgb(color))
+                .child(value.to_string()),
+        )
 }
 
 #[cfg(test)]

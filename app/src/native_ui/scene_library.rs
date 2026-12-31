@@ -14,7 +14,9 @@ use super::theme::{
 
 pub(super) fn scene_library_panel() -> Div {
     div()
-        .w(px(350.))
+        // Leave room for the scene actions and X-FADE control at the minimum width.
+        .w(relative(0.375))
+        .max_w(px(350.))
         .h_full()
         .flex_shrink_0()
         .flex()

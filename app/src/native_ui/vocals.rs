@@ -17,7 +17,7 @@ use super::panel::{panel_header, panel_header_with_action};
 use super::scene_library::{format_scene_number, scene_library_panel};
 use super::theme::{
     ACCENT_ORANGE, CONSOLE_LINE, CONSOLE_LINE_SOFT, CONSOLE_MUTED, CONSOLE_PANEL,
-    CONSOLE_SECONDARY, SCROLLBAR_CONTENT_INSET, STATUS_WARNING,
+    CONSOLE_SECONDARY, NARROW_WINDOW_BREAKPOINT, SCROLLBAR_CONTENT_INSET, STATUS_WARNING,
 };
 use crate::projector::{AppViewState, ChannelSummary};
 use crate::scenes::{SceneConfig, VocalEdit, VocalPlan, VocalRecallWarning, VocalSetup};
@@ -277,7 +277,7 @@ impl VocalsView {
             ))
     }
 
-    fn lead_selector(&self, scene: &SceneConfig) -> impl IntoElement {
+    fn lead_selector(&self, scene: &SceneConfig, narrow: bool) -> impl IntoElement {
         let id = scene.internal_scene_id;
         let linked = scene.scene_index.is_some();
         let setup = &self.snapshot.vocals;
@@ -289,7 +289,7 @@ impl VocalsView {
             .collect();
         let dispatcher = self.dispatcher.clone();
         bordered_button(SharedString::from(format!("vocal-lead-{id}")))
-            .w(px(224.))
+            .w(px(if narrow { 160. } else { 224. }))
             .dropdown_caret(true)
             .accessibility_label(format!("Lead for {}, {selected}", scene.scene_name))
             .tooltip(selected.clone())
@@ -312,7 +312,7 @@ impl VocalsView {
             })
     }
 
-    fn songs_panel(&self, plan: &VocalPlan) -> impl IntoElement {
+    fn songs_panel(&self, plan: &VocalPlan, narrow: bool) -> impl IntoElement {
         let rows = self.snapshot.scene_configs.iter().map(|scene| {
             let id = scene.internal_scene_id;
             let warning = if scene.scene_index.is_none() {
@@ -360,7 +360,7 @@ impl VocalsView {
                                 .child(div().text_color(rgb(STATUS_WARNING)).text_sm().child(text))
                         }),
                 )
-                .child(self.lead_selector(scene))
+                .child(self.lead_selector(scene, narrow))
         });
         let hint = "Other vocal mics get the backing level. Scenes without a lead stay unchanged.";
         div()
@@ -398,7 +398,7 @@ impl VocalsView {
 }
 
 impl Render for VocalsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let setup = &self.snapshot.vocals;
         let plan = setup.plan(&self.snapshot.scene_configs);
         let count = plan.song_count();
@@ -422,7 +422,10 @@ impl Render for VocalsView {
             .min_h_0()
             .gap_3()
             .child(self.mic_panel(cx))
-            .child(self.songs_panel(&plan));
+            .child(self.songs_panel(
+                &plan,
+                window.viewport_size().width < px(NARROW_WINDOW_BREAKPOINT),
+            ));
         let push = bordered_button("push-vocals")
             .primary()
             .label(if review { "CONFIRM PUSH" } else { "PUSH" })

@@ -384,6 +384,65 @@ fn software_updates_from_session_settings_and_one_click_icon(cx: &mut gpui_kit::
 }
 
 #[gpui_kit::test]
+fn narrow_window_keeps_show_controls_in_reach(cx: &mut gpui_kit::TestAppContext) {
+    use crate::connection_state::Lv1SystemIdentity;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let app = open_app(cx, &runtime);
+    let handle = app.handle;
+    cx.update(|cx| crate::native_ui::theme::install(cx).unwrap());
+    app.events
+        .send(UiEvent::Snapshot(Box::new(AppViewState {
+            state_version: 1,
+            connection: AppConnectionState::Connected,
+            connected_lv1_identity: Some(Lv1SystemIdentity {
+                uuid: None,
+                host: Some("Front of House Console with a long name".into()),
+                address: "192.0.2.1".into(),
+                port: 1234,
+            }),
+            ..Default::default()
+        })))
+        .unwrap();
+    for (width, height) in [(740., 640.), (768., 800.), (960., 640.), (1280., 800.)] {
+        cx.simulate_window_resize(handle.into(), size(px(width), px(height)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let bar = w.find("top-bar").bounds();
+            let mut left = bar.left();
+            for id in [
+                "session-menu",
+                "tab-Scenes",
+                "tab-Cue Lists",
+                "tab-Vocals",
+                "tab-Logs",
+                "tab-Settings",
+                "connection-status-label",
+                "open-connection",
+                "toggle-lockout",
+            ] {
+                let control = w.find(id).bounds();
+                assert!(
+                    control.left() >= left
+                        && control.right() <= bar.right()
+                        && control.size.width > px(0.),
+                    "{id} at {control:?} outside {bar:?} or overlapping another control"
+                );
+                left = control.right();
+            }
+            assert!(
+                w.find("status-time").bounds().right() <= w.find("bottom-status").bounds().right()
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn insertion_at_bottom_reveals_the_focused_editor_once(cx: &mut gpui_kit::TestAppContext) {
     use crate::cue_lists::{CueEntry, CueList};
     use uuid::Uuid;
@@ -414,7 +473,7 @@ fn insertion_at_bottom_reveals_the_focused_editor_once(cx: &mut gpui_kit::TestAp
         .unwrap();
     cx.run_until_parked();
     let handle = app.handle;
-    cx.simulate_window_resize(handle.into(), size(px(990.), px(650.)));
+    cx.simulate_window_resize(handle.into(), size(px(740.), px(640.)));
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
