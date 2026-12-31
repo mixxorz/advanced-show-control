@@ -1143,6 +1143,38 @@ mod macos {
         })?;
         let cue_scrollbar = cx.capture_screenshot(window.into())?;
         cue_scrollbar.save(output_dir.join("native-cue-scrollbar.png"))?;
+
+        // Compare the thumb at the drag endpoint, away from any hover transition.
+        let (x, y) = cx.update_window(window.into(), |_, window, cx| {
+            window.hover("tab-Settings", cx);
+            window.render_frame(cx);
+            let viewport = window.find("active-cue-entries").bounds();
+            let pixel = |v: gpui_kit::Pixels| (f32::from(v) * window.scale_factor()) as u32;
+            (
+                pixel(viewport.right() - px(8.)),
+                pixel(viewport.top() + px(200.)),
+            )
+        })?;
+        let focused = cx.capture_screenshot(window.into())?;
+        let other = cx.open_window(size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| gpui_kit::Empty)
+        })?;
+        cx.update_window(other.into(), |_, other, _| other.activate_window())?;
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find("inactive-window-overlay");
+        })?;
+        let inactive = cx.capture_screenshot(window.into())?;
+        let thumb = focused.get_pixel(x, y).0[0];
+        let dimmed = inactive.get_pixel(x, y).0[0];
+        assert!(
+            thumb > 40 && dimmed > 0 && dimmed < thumb,
+            "the visible cue scrollbar must dim with the window ({thumb} to {dimmed})"
+        );
+        cx.update_window(window.into(), |_, window, _| window.activate_window())?;
+        cx.run_until_parked();
+
         cx.update_window(window.into(), |_, window, cx| {
             window.scroll(
                 "active-cue-entries",

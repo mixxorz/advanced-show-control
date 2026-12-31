@@ -10,7 +10,7 @@ use gpui_kit::component::{Root, WindowExt as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, PathPromptOptions, PromptLevel, Render, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    deferred, div, prelude::FluentBuilder as _,
 };
 use tokio::sync::mpsc;
 
@@ -1098,7 +1098,10 @@ impl Render for AppRoot {
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
             .when(dimmed, |root| {
-                root.child(super::shell::inactive_window_notice())
+                // Scrollbars and popups paint after ordinary children, even the last one.
+                root.child(
+                    deferred(super::shell::inactive_window_notice()).with_priority(usize::MAX),
+                )
             })
     }
 }
