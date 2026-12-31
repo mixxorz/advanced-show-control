@@ -5,6 +5,25 @@ from pathlib import Path
 import time, tkinter as tk, os
 user = c.windll.user32
 user.SetProcessDPIAware()
+# Exercise Snap at 1080p on the hosted desktop only if its driver supports it.
+# CDS_FULLSCREEN requests a temporary display mode without changing the registry.
+def try_full_hd():
+    import atexit, struct
+    mode=c.create_string_buffer(220)
+    struct.pack_into('<H', mode, 68, 220)
+    sizes=set()
+    for index in range(1000):
+        if not user.EnumDisplaySettingsW(None,index,c.byref(mode)):
+            break
+        width,height=struct.unpack_from('<II',mode,172)
+        sizes.add((width,height))
+        if (width,height)==(1920,1080) and struct.unpack_from('<I',mode,168)[0]==32:
+            if user.ChangeDisplaySettingsW(c.byref(mode),4)==0:
+                atexit.register(user.ChangeDisplaySettingsW,None,0)
+                time.sleep(2)
+                break
+    print('Hosted display modes checked', sorted(sizes),flush=True)
+try_full_hd()
 log = Path('gallery.log')
 def trace():
     return log.read_text(errors='replace')
@@ -95,7 +114,9 @@ try:
     outer=wt.RECT()
     user.GetWindowRect(hwnd,c.byref(outer))
     chrome=(outer.right-outer.left-r.right, outer.bottom-outer.top-r.bottom)
-    for w,h in [(768,800),(960,640),(740,640)]:
+    # Keep requested client sizes within the available desktop, including native chrome.
+    available_height=user.GetSystemMetrics(1)-chrome[1]-40
+    for w,h in [(768,min(800,available_height)),(960,640),(740,640)]:
         assert user.SetWindowPos(hwnd,0,0,0,w+chrome[0],h+chrome[1],4)
         wait(.55)
         assert user.GetClientRect(hwnd,c.byref(r))
@@ -107,7 +128,11 @@ try:
     user.keybd_event(0x5B,0,2,0)
     wait(1.4)
     user.GetClientRect(hwnd,c.byref(r))
-    print("After Windows+Left",r.right,r.bottom)
+    user.GetWindowRect(hwnd,c.byref(outer))
+    print("After Windows+Left",r.right,r.bottom,"frame",outer.left,outer.top,outer.right,outer.bottom)
+    if user.GetSystemMetrics(0)==1920 and user.GetSystemMetrics(1)==1080:
+        assert 740<=r.right<=960 and r.bottom>800
+    print("All activation and scrollbar checks complete")
     assert focused>40 and 0<dimmed<focused and returned==focused
 finally:
     p.terminate()
