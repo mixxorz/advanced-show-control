@@ -38,7 +38,7 @@ let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopEle
 let info = windows.first { ($0["kCGWindowOwnerPID"] as? Int32)==pid && ($0["kCGWindowLayer"] as? Int)==0 }!
 let rect = CGRect(dictionaryRepresentation: info["kCGWindowBounds"] as! CFDictionary)!
 print("Gallery bounds",rect,"screen",NSScreen.main!.frame,"work area",NSScreen.main!.visibleFrame,"pid",pid)
-let point = CGPoint(x: rect.minX+64, y: rect.maxY-40)
+let point = CGPoint(x: rect.minX+52, y: rect.maxY-40)
 func click() {
     for kind in [CGEventType.mouseMoved,.leftMouseDown,.leftMouseUp] {
         let event = CGEvent(mouseEventSource: nil, mouseType: kind,mouseCursorPosition: point,mouseButton:.left)!
@@ -66,17 +66,17 @@ func switchAway() {
 func thumb() -> Double? {
     guard CGPreflightScreenCaptureAccess() else {print("No screen capture access");return nil}
     let file = local.appendingPathComponent("asc-only.png")
-    let w = (info[kCGWindowNumber] as! NSNumber).intValue
+    let w = (info[kCGWindowNumber as String] as! NSNumber).intValue
     let process=Process()
     process.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
     process.arguments=["-x","-o","-l",String(w),file.path]
     try? process.run()
     process.waitUntilExit()
-    guard process.terminationStatus == 0, let image = NSBitmapImageRep(contentsOf:file) else { return nil }
+    guard process.terminationStatus == 0, let data = try? Data(contentsOf:file), let image = NSBitmapImageRep(data:data) else { return nil }
     let scale = Double(image.pixelsWide)/rect.width
     let x = image.pixelsWide - Int(20*scale)
     let y = image.pixelsHigh - Int(445*scale)
-    guard let color=image.colorAt(x:x,y:y)?.usingColorSpace(.sRGB) else {return nil}
+    guard let color=image.colorAt(x:x,y:y)?.usingColorSpace(NSColorSpace.sRGB) else {return nil}
     print("Scrollbar RGB",color.redComponent,color.greenComponent,color.blueComponent)
     return color.redComponent
 }

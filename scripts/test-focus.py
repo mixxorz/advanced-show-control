@@ -45,16 +45,19 @@ def switch():
     assert 'ACTIVE false' in trace()
 def scroll_thumb():
     user.GetDC.restype=wt.HDC
-    dc=user.GetDC(hwnd)
+    dc=user.GetDC(0)
     pixel=c.windll.gdi32.GetPixel
     pixel.argtypes=[wt.HDC,c.c_int,c.c_int]
     try:
-        value=pixel(dc, r.right-20, 195)
+        where=wt.POINT(r.right-20,195)
+        assert user.ClientToScreen(hwnd,c.byref(where)) and user.WindowFromPoint(where)==hwnd
+        value=pixel(dc, where.x, where.y)
+        assert value!=-1
         rgb=tuple((value >> i)&255 for i in [0,8,16])
         print('Scrollbar RGB',rgb,flush=True)
         return rgb[0]
     finally:
-        user.ReleaseDC(hwnd,dc)
+        user.ReleaseDC(0,dc)
 other=tk.Tk()
 other.geometry('180x80+10+30')
 other.title('Focus test')
@@ -67,7 +70,7 @@ try:
     assert owner(hwnd)==p.pid,('gallery not foreground',p.pid,owner(hwnd))
     r=wt.RECT()
     assert user.GetClientRect(hwnd,c.byref(r))
-    pt=wt.POINT(65,r.bottom-41)
+    pt=wt.POINT(52,r.bottom-41)
     assert user.ClientToScreen(hwnd,c.byref(pt))
     print('ASC dimensions',r.right,r.bottom,'GO point',pt.x,pt.y,flush=True)
     user.SetCursorPos(pt.x,pt.y)
@@ -87,6 +90,24 @@ try:
     space()
     check(2)
     returned=scroll_thumb()
+    dpi=user.GetDpiForWindow(hwnd)
+    print("Desktop",user.GetSystemMetrics(0),user.GetSystemMetrics(1),"DPI",dpi)
+    outer=wt.RECT()
+    user.GetWindowRect(hwnd,c.byref(outer))
+    chrome=(outer.right-outer.left-r.right, outer.bottom-outer.top-r.bottom)
+    for w,h in [(768,800),(960,640),(740,640)]:
+        assert user.SetWindowPos(hwnd,0,0,0,w+chrome[0],h+chrome[1],4)
+        wait(.55)
+        assert user.GetClientRect(hwnd,c.byref(r))
+        print("Requested",w,h,"actual client",r.right,r.bottom)
+        assert (r.right,r.bottom)==(w,h)
+    user.keybd_event(0x5B,0,0,0)
+    user.keybd_event(0x25,0,0,0)
+    user.keybd_event(0x25,0,2,0)
+    user.keybd_event(0x5B,0,2,0)
+    wait(1.4)
+    user.GetClientRect(hwnd,c.byref(r))
+    print("After Windows+Left",r.right,r.bottom)
     assert focused>40 and 0<dimmed<focused and returned==focused
 finally:
     p.terminate()
