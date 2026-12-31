@@ -99,6 +99,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Deploy stable
-        run: |
-          mike deploy --config-file site/zensical.toml --push --update-aliases "${GITHUB_REF_NAME}" stable
-          mike set-default --config-file site/zensical.toml --push stable
+        # The product site owns index.html. Keep the manual at /stable/.
+        run: mike deploy --config-file site/zensical.toml --push --update-aliases "${GITHUB_REF_NAME}" stable
