@@ -397,27 +397,35 @@ impl Render for AppShell {
 
 // AppRoot captures the activation press before the shell or its dialogs receive it.
 pub(super) fn inactive_window_notice() -> impl IntoElement {
+    let amber = rgb(STATUS_WARNING);
+    let rule = || div().w(px(40.)).h(px(2.)).bg(amber.opacity(0.78));
+
     div()
         .id("inactive-window-overlay")
         .test_support()
         .absolute()
         .inset_0()
-        .bg(rgb(0x000000).opacity(0.42))
+        .bg(rgb(0x000000).opacity(0.48))
         .flex()
         .justify_center()
         .items_center()
+        .child(div().absolute().inset_0().border_3().border_color(amber))
         .child(
             div()
-                .id("window-not-focused")
-                .test_support()
-                .px_5()
-                .py_2()
-                .rounded_sm()
-                .bg(rgb(STATUS_WARNING))
-                .text_color(rgb(CONSOLE_BG))
-                .text_xl()
-                .font_semibold()
-                .child("WINDOW NOT FOCUSED"),
+                .flex()
+                .gap(px(16.))
+                .items_center()
+                .child(rule())
+                .child(
+                    div()
+                        .id("window-not-focused")
+                        .test_support()
+                        .text_size(px(25.))
+                        .font_semibold()
+                        .text_color(amber)
+                        .child("WINDOW NOT FOCUSED"),
+                )
+                .child(rule()),
         )
 }
 
