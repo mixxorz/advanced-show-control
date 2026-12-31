@@ -863,17 +863,27 @@ impl CueListsView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_4()
                     .border_b_1()
                     .border_color(rgb(theme::CONSOLE_LINE))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .font_family("Fira Code")
                             .text_lg()
                             .text_color(rgb(theme::ACCENT_ORANGE))
                             .child(title),
                     )
-                    .child(div().flex().gap_2().child(cue_button).child(manage)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(cue_button)
+                            .child(manage),
+                    ),
             )
             .child(
                 div()
@@ -2104,7 +2114,7 @@ impl Render for CueListsView {
                     .child(self.render_cue_pane(cx)),
             )
             .when(self.manager.is_open(), |root| {
-                root.child(self.render_manage_overlay(cx))
+                root.child(gpui_kit::deferred(self.render_manage_overlay(cx)))
             })
     }
 }

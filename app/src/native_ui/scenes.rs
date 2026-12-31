@@ -472,7 +472,7 @@ impl ScenesView {
             })
             .child(self.render_scope(scene, cx))
             .when_some(self.overwrite.request(), |editor, pending| {
-                editor.child(self.render_overwrite(pending, cx))
+                editor.child(gpui_kit::deferred(self.render_overwrite(pending, cx)))
             })
     }
 

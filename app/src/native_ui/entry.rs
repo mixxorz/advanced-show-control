@@ -29,6 +29,10 @@ impl RuntimeOwnership {
     }
 }
 
+pub(super) fn minimum_window_size() -> gpui_kit::Size<gpui_kit::Pixels> {
+    size(px(740.), px(640.))
+}
+
 pub fn run() -> Result<()> {
     let mut runtime = NativeRuntime::build()?;
     let commands = runtime.commands();
@@ -75,7 +79,7 @@ pub fn run() -> Result<()> {
             let result = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(640.))),
+                    window_min_size: Some(minimum_window_size()),
                     app_id: Some(super::APP_IDENTIFIER.to_string()),
                     ..Default::default()
                 },
