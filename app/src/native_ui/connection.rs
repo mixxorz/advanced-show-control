@@ -62,6 +62,7 @@ enum ProbeState {
 #[derive(Default)]
 pub struct ConnectionState {
     pub mode: ConnectionDialogMode,
+    discovery: Option<tokio::sync::oneshot::Sender<()>>,
     request: ConnectionRequest,
     pub command_error: Option<String>,
     latency_session_id: u64,
@@ -75,6 +76,11 @@ impl ConnectionState {
             mode: ConnectionDialogMode::Startup,
             ..Self::default()
         }
+    }
+
+    pub(super) fn ensure_discovery(&mut self, dispatcher: &CommandDispatcher) {
+        self.discovery
+            .get_or_insert_with(|| dispatcher.subscribe_discovery());
     }
 
     pub fn is_visible(&self) -> bool {
@@ -125,6 +131,7 @@ impl ConnectionState {
     }
 
     pub fn close(&mut self) {
+        self.discovery = None;
         self.invalidate_latency_session();
         self.mode = ConnectionDialogMode::Closed;
     }

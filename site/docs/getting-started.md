@@ -28,6 +28,8 @@ Advanced Show Control searches for LV1 systems when it opens.
 
 ![The Connect to LV1 dialog lists available and unavailable systems.](assets/screenshots/connection-systems-found.png)
 
+While the dialog is open, ASC listens continuously on all active IPv4 network adapters that support multicast. A console that stops announcing itself drops off the list after about six seconds.
+
 1. Wait for your console to appear as **Available**. The dialog checks available consoles and shows **Testing…**, the TCP connection time in milliseconds, or **Probe failed**. Hover over a failure for details.
 2. Select the console.
 3. Confirm that the top bar shows **Connected** and the correct console name.

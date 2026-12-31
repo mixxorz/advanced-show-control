@@ -1,9 +1,9 @@
+mod activation;
 mod software_updates;
 use software_updates::UpdateRequest;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Root, WindowExt as _};
@@ -130,6 +130,11 @@ impl AppRoot {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let initial = AppViewState::default();
+        #[cfg(windows)]
+        activation::configure_windows_activation(
+            window,
+            initial.settings.dim_window_when_unfocused,
+        );
         let connection = Rc::new(RefCell::new(ConnectionState::startup()));
         let connection_focus = cx.focus_handle();
         let connection_return_focus = Rc::new(RefCell::new(Some(focus.clone())));
@@ -161,6 +166,9 @@ impl AppRoot {
                         );
                     }
                     open_connection_state.borrow_mut().open_manual();
+                    open_connection_state
+                        .borrow_mut()
+                        .ensure_discovery(&open_dispatcher);
                     open_connection_focus.focus(window, cx);
                     begin_automatic_latency_probes(
                         &open_connection_state,
@@ -178,7 +186,7 @@ impl AppRoot {
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
         Self::spawn_event_pump(ui_events, cx);
-        Self::spawn_discovery_refresh(dispatcher.clone(), connection.clone(), cx);
+        connection.borrow_mut().ensure_discovery(&dispatcher);
 
         dispatcher.dispatch(|commands| async move {
             commands.startup_auto_connect_lv1().await.map(|_| ())
@@ -222,25 +230,6 @@ impl AppRoot {
         .detach();
     }
 
-    fn spawn_discovery_refresh(
-        dispatcher: CommandDispatcher,
-        connection: Rc<RefCell<ConnectionState>>,
-        cx: &mut Context<Self>,
-    ) {
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |_, _| {
-            loop {
-                if connection.borrow().is_visible() {
-                    dispatcher.dispatch(|commands| async move {
-                        commands.refresh_lv1_discovery(None).await.map(|_| ())
-                    });
-                }
-                executor.timer(Duration::from_secs(5)).await;
-            }
-        })
-        .detach();
-    }
-
     fn handle_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             UiEvent::Snapshot(snapshot) => {
@@ -252,6 +241,11 @@ impl AppRoot {
                 if previous.settings.dim_window_when_unfocused
                     != snapshot.settings.dim_window_when_unfocused
                 {
+                    #[cfg(windows)]
+                    activation::configure_windows_activation(
+                        window,
+                        snapshot.settings.dim_window_when_unfocused,
+                    );
                     cx.notify();
                 }
                 if previous.updates != snapshot.updates
@@ -496,6 +490,9 @@ impl AppRoot {
                 Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
         }
         self.connection.borrow_mut().open_manual();
+        self.connection
+            .borrow_mut()
+            .ensure_discovery(&self.dispatcher);
         self.connection_focus.focus(window, cx);
         self.sync_connection_dialog(window, cx);
     }
@@ -1073,7 +1070,16 @@ impl Render for AppRoot {
             .on_action(cx.listener(Self::on_hide))
             .on_action(cx.listener(Self::on_hide_others));
         let connection_visible = self.connection.borrow().is_visible();
+        let dim_enabled = self
+            .latest_snapshot
+            .borrow()
+            .settings
+            .dim_window_when_unfocused;
+        let dimmed = dim_enabled && !window.is_window_active();
         root.on_key_down(cx.listener(Self::on_key_down))
+            .when(dim_enabled, |root| {
+                root.child(activation::capture_activation_press(dimmed))
+            })
             .child(self.shell.clone())
             .when(connection_visible, |root| {
                 root.child(render_connection_overlay(
@@ -1091,15 +1097,9 @@ impl Render for AppRoot {
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
-            .when(
-                !window.is_window_active()
-                    && self
-                        .latest_snapshot
-                        .borrow()
-                        .settings
-                        .dim_window_when_unfocused,
-                |root| root.child(super::shell::inactive_window_notice()),
-            )
+            .when(dimmed, |root| {
+                root.child(super::shell::inactive_window_notice())
+            })
     }
 }
 
